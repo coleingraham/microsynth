@@ -734,9 +734,11 @@ const AMP_OS: f32 = 4.0;
 ///   ```
 ///
 ///   A loud onset pushes the operating point down: the stage grows more
-///   asymmetric, then recovers. The plate voltage's static step that comes
-///   with the shift is behind the output coupling capacitor, so it is not
-///   in the output (it is subtracted with `f(b0 + b)`).
+///   asymmetric, then recovers. Subtracting `f(b0 + b)` also removes the
+///   plate voltage's slow swing that comes with the shift. That is a
+///   deliberate simplification: a real coupling capacitor would pass that
+///   swing as a low-frequency thump (attack 2 ms, release `recover`), which
+///   this model leaves out so the stage ends a note cleanly.
 /// - Output coupling: a one-pole high-pass at 10 Hz after the plate
 ///   low-pass, on the wet path only, removes the DC the asymmetric curve
 ///   rectifies from a signal (its time constant is 16 ms), so the stage
@@ -1275,7 +1277,7 @@ fn bilinear3(num: &[f64; 4], den: &[f64; 4], fs: f64) -> ([f64; 4], [f64; 4]) {
 /// when a knob or `model` changes; the filter state is kept across a change,
 /// so a knob moved mid-note may click. The digital response is `H` at the
 /// warped frequency `2fs·tan(πf/fs)`; against the analog response it is
-/// within 0.04 dB to 2 kHz at 48 kHz, and the warping grows above that where
+/// within 0.05 dB to 2 kHz at 48 kHz, and the warping grows above that where
 /// the response is steep (0.17 dB at 4 kHz and 0.80 dB at 8 kHz for model 0
 /// with every knob at 0; 0.22 dB at 8 kHz for model 2 at noon).
 ///
@@ -1718,7 +1720,7 @@ impl UGen for PowerAmp {
         let hpf = Bq::hpf(XFMR_HPF_HZ, XFMR_HPF_Q, fs);
         let lpf_a = one_pole_a(XFMR_LPF_HZ.min(NYQ_CAP * fs), fs);
         let res = Bq::peak(res_hz, RESONANCE_Q, resonance, fs);
-        // a section above 0.45·fs is skipped (it would be unstable)
+        // a section above 0.45·fs is skipped (a conservative cap below Nyquist)
         let pres = if PRESENCE_HZ <= NYQ_CAP * fs {
             Bq::high_shelf(PRESENCE_HZ, presence, fs)
         } else {
@@ -1931,7 +1933,7 @@ fn cabinet_sections(model: usize, fs: f64) -> ([Bq; CAB_MAX_SECTIONS], usize, f6
     let top = NYQ_CAP * fs;
     for (k, s) in v.sections.iter().enumerate() {
         // low-pass corners are capped at 0.45·fs; any other section above it
-        // is skipped (at low sample rates a peak above it would be unstable)
+        // is skipped (a conservative cap: a corner above Nyquist is unstable)
         bq[k] = match *s {
             Hp(f, q) if f <= top => Bq::hpf(f, q, fs),
             Lp(f, q) => Bq::lpf(f.min(top), q, fs),

@@ -442,7 +442,7 @@
 //!
 //! | Name | Inputs | Description |
 //! |------|--------|-------------|
-//! | `tubeStage` | `in`, `drive`, `bias`, `asym`, `hpf`, `lpf`, `cathode`, `cathodeDb`, `block`, `recover`, `level`, `mix`, `os` | One triode gain stage: oversampled, antialiased asymmetric soft clipper between a coupling high-pass, a cathode shelf and a plate low-pass, with a grid-conduction bias shift |
+//! | `tubeStage` | `in`, `drive`, `bias`, `asym`, `hpf`, `lpf`, `cathode`, `cathodeDb`, `block`, `recover`, `level`, `mix`, `os` | One triode gain stage: oversampled, antialiased asymmetric soft clipper between a coupling high-pass, a cathode shelf and a plate low-pass, with a grid-conduction bias shift and a 10 Hz output coupling high-pass |
 //! | `toneStack` | `in`, `bass`, `mid`, `treble`, `model`, `level` | The passive three-knob tone stack (five component sets), with a fixed makeup so the knobs change tone, not level, at 1 kHz |
 //! | `powerAmp` | `in`, `drive`, `asym`, `xover`, `sag`, `sagTime`, `xfmr`, `resonance`, `resHz`, `presence`, `tremRate`, `tremDepth`, `level`, `os` | Output stage: push-pull to single-ended clipping, crossover, supply sag, transformer saturation, speaker resonance and presence, bias tremolo |
 //! | `cabinet` | `in`, `model`, `bright`, `low`, `level` | Parametric speaker cabinet: five voicings (`closed-4x12`, `open-1x12`, `open-2x12-dark`, `bass-4x10`, `bass-1x15`) |

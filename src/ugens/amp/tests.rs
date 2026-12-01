@@ -1327,7 +1327,7 @@ fn a_bypassed_shaper_reenables_without_a_spike() {
 /// 0.45·fs are skipped), and the nonlinear stages run there without a panic.
 #[test]
 fn low_sample_rates_stay_stable() {
-    for fs in [8000.0, 11025.0] {
+    for fs in [1000.0, 4000.0, 8000.0, 11025.0] {
         for model in 0..5 {
             for (bright, low) in [(0.0, 0.0), (6.0, 6.0), (-6.0, -6.0)] {
                 let p: Vec<(&str, f32)> =

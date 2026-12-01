@@ -333,8 +333,8 @@ const SILENCE_PASS_THROUGH: &[&str] = &[
     // largest time shift), so its input's silence reaches its output
     "Steepen",
     // amplifier stages: an oversampled stage holds 24 samples of filter
-    // history; `TubeStage`'s grid-conduction shift leaves at most a
-    // decaying DC tail (τ `recover`, ≤ 1 s) after its input stops
+    // history; `TubeStage`'s output coupling leaves at most a 16 ms
+    // decaying tail after its input stops
     "TubeStage",
     "ToneStack",
     "PowerAmp",

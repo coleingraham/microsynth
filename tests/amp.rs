@@ -101,8 +101,10 @@ fn a_panned_voice_keeps_the_far_channel_silent() {
 /// coupling removes the rectified DC, and the grid-conduction shift leaves no
 /// static offset. Rendered without freeing, the output is under −80 dBFS
 /// from 150 ms after the note's end; at the free (which comes as the envelope
-/// ends) the step cut off is the output coupling's tail of the note's
-/// rectified DC: under −60 dBFS at the defaults and under −25 dBFS at the
+/// ends) what is cut off is the end of the note itself, amplified by the
+/// drive, plus the output coupling's tail of the note's rectified DC (the
+/// tail dominates only at the extreme setting): under −60 dBFS at the
+/// defaults for this 110 Hz note and under −25 dBFS at the
 /// most blocking a stage can do (`block` 1, `recover` 1 s, drive 24 dB),
 /// where a held DC of about −1.2 (+1.6 dBFS) was cut before.
 #[test]
