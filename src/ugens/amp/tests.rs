@@ -1534,8 +1534,11 @@ fn tremolo_rate_and_depth() {
     let ac = |lag: usize| -> f64 {
         e.iter().zip(&e[lag..]).map(|(a, b)| a * b).sum::<f64>() / (e.len() - lag) as f64
     };
-    let (lo, hi) = (30, 45); // 150–225 ms
-    let best = (lo..=hi).max_by(|a, b| ac(*a).total_cmp(&ac(*b))).unwrap();
+    let (lo, hi) = (8, 60); // 40–300 ms: the first local maximum near the largest is the period
+    let top = (lo..=hi).map(ac).fold(f64::MIN, f64::max);
+    let best = (lo..=hi)
+        .find(|&k| ac(k) >= 0.9 * top && ac(k) >= ac(k - 1) && ac(k) >= ac(k + 1))
+        .unwrap();
     let (a, b, c) = (ac(best - 1), ac(best), ac(best + 1));
     let lag = best as f64 + 0.5 * (a - c) / (a - 2.0 * b + c);
     let rate = 1.0 / (lag * 0.005);
