@@ -1,4 +1,4 @@
-//! Tests of the amplifier stages (plan §5): helper units, the tone-stack
+//! Tests of the amplifier stages: helper units, the tone-stack
 //! oracles, the cabinet spec, the static nonlinear behaviour, aliasing, sag,
 //! tremolo, blocking, latency and per-channel independence. They run in the
 //! crate so they can reach the oversampler, the ADAA switch and the bias
@@ -451,8 +451,8 @@ fn proto_db(k: &OsKernel, f: f64) -> f64 {
     db((re * re + im * im).sqrt())
 }
 
-/// The prototype as built. The plan asked for ±0.05 dB to 0.4·fs and
-/// −75 dB beyond 0.55·fs; its own filter (24·L + 1 taps, β 8, cutoff
+/// The prototype as built. The design asked for ±0.05 dB to 0.4·fs and
+/// −75 dB beyond 0.55·fs; the specified filter (24·L + 1 taps, β 8, cutoff
 /// 0.45·fs) cannot reach either: it is −0.80 dB at 0.4·fs and −63 dB at
 /// 0.55·fs. The thresholds below are the measured filter's: ±0.01 dB to
 /// 0.35·fs, ≤ −62 dB from 0.55·fs and ≤ −80 dB from 0.6·fs.
@@ -619,7 +619,7 @@ fn log_grid(lo: f64, hi: f64, n: usize) -> Vec<f64> {
         .collect()
 }
 
-/// 5.2.1: the node's impulse response matches makeup × H(s) at the warped
+/// the node's impulse response matches makeup × H(s) at the warped
 /// frequency 2fs·tan(πf/fs) to 0.01 dB, every model × knob setting × rate.
 #[test]
 fn tone_stack_matches_the_analog_oracle() {
@@ -665,7 +665,7 @@ fn tone_stack_matches_the_analog_oracle() {
     std::println!("tone stack worst |error| vs warped analog: {worst:.2e} dB");
 }
 
-/// Nodal solve of the §3.2 netlist (unknowns T, OUT, Y, X, Z, W; IN driven
+/// Nodal solve of the `ToneStack` doc's netlist (unknowns T, OUT, Y, X, Z, W; IN driven
 /// at 1 V): complex Gaussian elimination with partial pivoting.
 fn netlist_out(p: &ToneStackParts, t: f64, m: f64, l: f64, f: f64) -> (f64, f64) {
     type C = (f64, f64);
@@ -734,7 +734,7 @@ fn netlist_out(p: &ToneStackParts, t: f64, m: f64, l: f64, f: f64) -> (f64, f64)
     div(a[1][n], a[1][1])
 }
 
-/// 5.2.2: the coded b/a polynomials equal the nodal solution of the
+/// the coded b/a polynomials equal the nodal solution of the
 /// netlist to 1e-6 dB (a transcription check of the long formulas).
 #[test]
 fn tone_stack_polynomials_match_the_netlist() {
@@ -760,7 +760,7 @@ fn tone_stack_polynomials_match_the_netlist() {
     std::println!("tone stack polynomial vs netlist worst: {worst:.2e} dB");
 }
 
-/// 5.2.3 and 5.2.4: the reference curves at 48 kHz within 0.1 dB, and the
+/// and the reference curves at 48 kHz within 0.1 dB, and the
 /// makeups.
 #[test]
 fn tone_stack_reference_curves_and_makeups() {
@@ -835,7 +835,7 @@ fn tone_stack_reference_curves_and_makeups() {
 
 // ================================================================== cabinet
 
-/// The §3.4 design targets (Hz, dB re 1 kHz) and the plan's fit errors at
+/// The cabinets' design targets (Hz, dB re 1 kHz) and their fits' errors at
 /// 48 and 44.1 kHz.
 #[allow(clippy::type_complexity)]
 const CAB_TARGETS: [(&[(f64, f64)], f64, f64); 5] = [
@@ -961,9 +961,9 @@ fn target_at(t: &[(f64, f64)], f: f64) -> f64 {
     unreachable!()
 }
 
-/// 5.7: the impulse response is the product of the listed biquads to 0.01
+/// the impulse response is the product of the listed biquads to 0.01
 /// dB; |H(1 kHz)| = 0 dB; and the response stays within the fit error +
-/// 0.2 dB of the design target. The plan's fit errors were taken on a
+/// 0.2 dB of the design target. The fit errors were first taken on a
 /// coarse grid; this test checks 200 log-spaced points, see the report.
 #[test]
 fn cabinet_matches_its_sections_and_its_target() {
@@ -1016,7 +1016,7 @@ fn thd_curve(s: &StageSpec) -> Vec<f64> {
 /// trade a little THD between levels as blocking moves its operating point.
 const THD_SATURATED_DB: f64 = -10.0;
 
-/// 5.3: THD is non-decreasing in input level (0.5 dB tolerance) for the
+/// THD is non-decreasing in input level (0.5 dB tolerance) for the
 /// tube stages and for every power stage. Two exceptions, both measured and
 /// reported: a power stage with crossover (`xover` > 0) is checked only
 /// from −12 dBFS up, because the crossover makes THD fall with level below
@@ -1053,7 +1053,7 @@ fn thd_rises_with_level() {
 }
 
 /// Crossover distortion acts: at `xover` 0.5 the THD falls as the level
-/// rises from −20 to −12 dBFS (the plan expected the fall between −40 and
+/// rises from −20 to −12 dBFS (the design expected the fall between −40 and
 /// −30 dBFS; with the 0.05 crossover width and the default 6 dB drive the
 /// crossover's THD peaks near −20 dBFS), and without crossover it does not.
 #[test]
@@ -1222,7 +1222,7 @@ fn h2_h1(y: &[f32], start: usize) -> f64 {
     db(hann_amp(w, 2.0 * F_TEST, SR) / hann_amp(w, F_TEST, SR))
 }
 
-/// 5.3 blocking: a −6 dBFS burst shifts the bias so the second harmonic
+/// blocking: a −6 dBFS burst shifts the bias so the second harmonic
 /// moves ≥ 3 dB from the burst's start to its end; after the burst, the
 /// shift recovers with τ = `recover` (60 ms) ± 15 %.
 #[test]
@@ -1332,7 +1332,7 @@ fn alias_chain_db(chain: &[StageSpec], f0: f64, amp: f64) -> f64 {
     inharmonic_db(&y, SETTLE, f0, SR)
 }
 
-/// 5.4, the headline test: inharmonic energy re the fundamental.
+/// The headline test: inharmonic energy re the fundamental.
 #[test]
 fn aliasing() {
     const OS: [&[(&str, f32)]; 4] = [
@@ -1442,7 +1442,7 @@ fn gain_trace(x: &[f32], y: &[f32], win: usize) -> Vec<f64> {
         .collect()
 }
 
-/// 5.5: sag lowers the gain ≥ 2 dB within 50 ms of a step up, and after the
+/// sag lowers the gain ≥ 2 dB within 50 ms of a step up, and after the
 /// step down the gain recovers with τ ≈ `sagTime` (± 25 %). With sag 0 the
 /// gain is steady within each level.
 #[test]
@@ -1517,7 +1517,7 @@ fn sag_follows_the_envelope() {
     );
 }
 
-/// 5.6: a held sine's 5 ms RMS envelope is periodic at 5.5 Hz ± 1 % with
+/// a held sine's 5 ms RMS envelope is periodic at 5.5 Hz ± 1 % with
 /// a peak-to-trough of 5–7 dB at `tremDepth` 0.5.
 #[test]
 fn tremolo_rate_and_depth() {
@@ -1546,7 +1546,7 @@ fn tremolo_rate_and_depth() {
 
 // ================================================= per-channel independence
 
-/// 5.9: a sine on L and silence on R: R is exactly 0 after every stage, at
+/// a sine on L and silence on R: R is exactly 0 after every stage, at
 /// every variety's settings.
 #[test]
 fn channels_are_independent() {

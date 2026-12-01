@@ -9,7 +9,7 @@
 //! cargo run --release --example amp_render -- --varieties varieties.json \
 //!     <variety | chain.json> in.wav out.wav \
 //!     [--os N] [--nominal-db X | --no-nominal] [--restore] [--no-makeup] \
-//!     [--set STAGE.PARAM=VALUE]... [--no-align]
+//!     [--set STAGE.PARAM=VALUE]... [--no-align] [--out-gain-db X]
 //! cargo run --release --example amp_render -- --varieties varieties.json --measure
 //! cargo run --release --example amp_render -- --varieties varieties.json --list
 //! ```
@@ -32,7 +32,8 @@
 //! padded at the end) so it lines up with the input sample for sample.
 //!
 //! `--set 0.drive=18` overrides one stage's parameter (stage index from 0);
-//! `--os N` sets `os` on every oversampling stage.
+//! `--os N` sets `os` on every oversampling stage. `--out-gain-db X` scales the
+//! output by a fixed gain (for chains without a `level` port, e.g. `softClip`).
 //!
 //! The tool prints one JSON line: pre-gain, makeup, latency, CPU time and
 //! render cost. Loudness is measured elsewhere (the project's BS.1770
@@ -244,7 +245,12 @@ fn gated_rms_db(x: &[Vec<f32>], sr: f32) -> f64 {
     while start + w <= n {
         let p: f64 = x
             .iter()
-            .map(|c| c[start..start + w].iter().map(|v| (*v as f64).powi(2)).sum::<f64>())
+            .map(|c| {
+                c[start..start + w]
+                    .iter()
+                    .map(|v| (*v as f64).powi(2))
+                    .sum::<f64>()
+            })
             .sum::<f64>()
             / (w * x.len()) as f64;
         if p > 1e-6 {
@@ -267,6 +273,7 @@ struct Opts {
     os: Option<f32>,
     nominal: Option<f64>,
     restore: bool,
+    out_gain_db: f64,
     makeup: bool,
     align: bool,
     sets: Vec<(usize, String, f32)>,
@@ -281,6 +288,7 @@ fn parse_args() -> Opts {
         os: None,
         nominal: Some(-18.0),
         restore: false,
+        out_gain_db: 0.0,
         makeup: true,
         align: true,
         sets: vec![],
@@ -294,7 +302,9 @@ fn parse_args() -> Opts {
         let a = &args[i];
         let mut next = || {
             i += 1;
-            args.get(i).cloned().unwrap_or_else(|| panic!("{a} needs a value"))
+            args.get(i)
+                .cloned()
+                .unwrap_or_else(|| panic!("{a} needs a value"))
         };
         match a.as_str() {
             "--varieties" => o.varieties = Some(next()),
@@ -302,6 +312,7 @@ fn parse_args() -> Opts {
             "--nominal-db" => o.nominal = Some(next().parse().expect("--nominal-db X")),
             "--no-nominal" => o.nominal = None,
             "--restore" => o.restore = true,
+            "--out-gain-db" => o.out_gain_db = next().parse().expect("--out-gain-db X"),
             "--no-makeup" => o.makeup = false,
             "--no-align" => o.align = false,
             "--measure" => o.measure = true,
@@ -375,7 +386,7 @@ fn render_file(o: &Opts) {
     let t = Instant::now();
     let mut y = run(&mut nodes, &x, sr);
     let cpu = t.elapsed().as_secs_f64();
-    let post = if o.restore { 1.0 / g } else { 1.0 };
+    let post = if o.restore { 1.0 / g } else { 1.0 } * 10f64.powf(o.out_gain_db / 20.0) as f32;
     for c in y.iter_mut() {
         c.drain(..latency);
         c.truncate(n);
@@ -396,6 +407,7 @@ fn render_file(o: &Opts) {
             "input_gated_rms_dbfs": in_db,
             "pre_gain_db": pre_gain_db,
             "restored": o.restore,
+            "out_gain_db": o.out_gain_db,
             "makeup_db": if o.makeup { chain.makeup_db } else { 0.0 },
             "latency_samples": latency,
             "cpu_s": cpu,
@@ -483,8 +495,14 @@ fn measure(o: &Opts) {
             let thd = 100.0 * (h[1..].iter().sum::<f64>() / h[0]).sqrt();
             r.insert(format!("thd_pct_{label}"), thd.into());
             if label == "nominal" {
-                r.insert("h2_db_re_h1_nominal".into(), (10.0 * (h[1] / h[0]).log10()).into());
-                r.insert("h3_db_re_h1_nominal".into(), (10.0 * (h[2] / h[0]).log10()).into());
+                r.insert(
+                    "h2_db_re_h1_nominal".into(),
+                    (10.0 * (h[1] / h[0]).log10()).into(),
+                );
+                r.insert(
+                    "h3_db_re_h1_nominal".into(),
+                    (10.0 * (h[2] / h[0]).log10()).into(),
+                );
             }
         }
         // THD against the input level re nominal, at the chain's output and, when the chain
@@ -535,7 +553,10 @@ fn measure(o: &Opts) {
         r.insert("small_signal_db_re_1k".into(), resp.into());
         // the character measurements
         character(&v, &c, &reg, &mut r);
-        r.insert("cost_native_cpu_s_per_s_stereo".into(), cost(&c, &reg).into());
+        r.insert(
+            "cost_native_cpu_s_per_s_stereo".into(),
+            cost(&c, &reg).into(),
+        );
         if v.name == "high-gain-tight" {
             for os in [2.0, 8.0] {
                 let mut c2 = c.clone();
@@ -546,10 +567,13 @@ fn measure(o: &Opts) {
         eprintln!("measured {}", v.name);
         results.insert(v.name.clone(), r.into());
     }
-    println!("{}", serde_json::to_string_pretty(&Value::Object(results)).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Object(results)).unwrap()
+    );
 }
 
-/// Measurements of a variety's intended character (plan §4, "measurable").
+/// Measurements of a variety's intended character (its measurable design aims).
 fn character(v: &Chain, c: &Chain, reg: &UGenRegistry, r: &mut serde_json::Map<String, Value>) {
     let fs = SR as f64;
     // a held C major chord at the nominal level: three sines
@@ -586,8 +610,8 @@ fn character(v: &Chain, c: &Chain, reg: &UGenRegistry, r: &mut serde_json::Map<S
         .filter(|w| w.len() == 240)
         .map(|w| db(rms(w)))
         .collect();
-    let pt = env.iter().cloned().fold(f64::MIN, f64::max)
-        - env.iter().cloned().fold(f64::MAX, f64::min);
+    let pt =
+        env.iter().cloned().fold(f64::MIN, f64::max) - env.iter().cloned().fold(f64::MAX, f64::min);
     r.insert("held_chord_peak_to_trough_db".into(), pt.into());
     // sag release: chord off → a quiet −30 dBFS probe; gain recovery τ
     if v.name.starts_with("edge-breakup") {
@@ -602,7 +626,12 @@ fn character(v: &Chain, c: &Chain, reg: &UGenRegistry, r: &mut serde_json::Map<S
             .collect();
         let fin = gr[90];
         let pts: Vec<(f64, f64)> = (3..40)
-            .map(|k| (k as f64 * win as f64 / fs, (fin - gr[k]).abs().max(1e-6).ln()))
+            .map(|k| {
+                (
+                    k as f64 * win as f64 / fs,
+                    (fin - gr[k]).abs().max(1e-6).ln(),
+                )
+            })
             .collect();
         let n = pts.len() as f64;
         let (mx, my) = pts
@@ -623,14 +652,22 @@ fn character(v: &Chain, c: &Chain, reg: &UGenRegistry, r: &mut serde_json::Map<S
             })
             .collect();
         let y = mono(c, reg, &x);
-        let p = power_spectrum(&y[12000..12000 + ANALYSIS_LEN].iter().map(|v| *v as f64).collect::<Vec<_>>());
+        let p = power_spectrum(
+            &y[12000..12000 + ANALYSIS_LEN]
+                .iter()
+                .map(|v| *v as f64)
+                .collect::<Vec<_>>(),
+        );
         let bin = fs / ANALYSIS_LEN as f64;
         let at = |f: f64| -> f64 {
             let k = (f / bin).round() as usize;
             p[k - 10..=k + 10].iter().sum()
         };
         let low_p: f64 = p[(20.0 / bin) as usize..(60.0 / bin) as usize].iter().sum();
-        r.insert("imd_below_60_db_re_82".into(), (10.0 * (low_p / at(82.41)).log10()).into());
+        r.insert(
+            "imd_below_60_db_re_82".into(),
+            (10.0 * (low_p / at(82.41)).log10()).into(),
+        );
     }
     // pink-ish noise at low level: 500 Hz–2 kHz band re 100 Hz band
     {
@@ -649,17 +686,38 @@ fn character(v: &Chain, c: &Chain, reg: &UGenRegistry, r: &mut serde_json::Map<S
             })
             .collect();
         let y = mono(c, reg, &x);
-        let px = power_spectrum(&x[12000..12000 + ANALYSIS_LEN].iter().map(|v| *v as f64).collect::<Vec<_>>());
-        let py = power_spectrum(&y[12000..12000 + ANALYSIS_LEN].iter().map(|v| *v as f64).collect::<Vec<_>>());
+        let px = power_spectrum(
+            &x[12000..12000 + ANALYSIS_LEN]
+                .iter()
+                .map(|v| *v as f64)
+                .collect::<Vec<_>>(),
+        );
+        let py = power_spectrum(
+            &y[12000..12000 + ANALYSIS_LEN]
+                .iter()
+                .map(|v| *v as f64)
+                .collect::<Vec<_>>(),
+        );
         let bin = fs / ANALYSIS_LEN as f64;
         let band = |p: &[f64], lo: f64, hi: f64| -> f64 {
-            p[(lo / bin) as usize..(hi / bin) as usize].iter().sum::<f64>()
+            p[(lo / bin) as usize..(hi / bin) as usize]
+                .iter()
+                .sum::<f64>()
                 / ((hi - lo) / bin)
         };
         let gain = |lo: f64, hi: f64| 10.0 * (band(&py, lo, hi) / band(&px, lo, hi)).log10();
-        r.insert("pink_gain_500_2k_minus_100_db".into(), (gain(500.0, 2000.0) - gain(80.0, 125.0)).into());
-        r.insert("pink_gain_above_4k_minus_1k_db".into(), (gain(4000.0, 12000.0) - gain(900.0, 1100.0)).into());
-        r.insert("pink_gain_2k_3k_minus_1k_db".into(), (gain(2000.0, 3000.0) - gain(900.0, 1100.0)).into());
+        r.insert(
+            "pink_gain_500_2k_minus_100_db".into(),
+            (gain(500.0, 2000.0) - gain(80.0, 125.0)).into(),
+        );
+        r.insert(
+            "pink_gain_above_4k_minus_1k_db".into(),
+            (gain(4000.0, 12000.0) - gain(900.0, 1100.0)).into(),
+        );
+        r.insert(
+            "pink_gain_2k_3k_minus_1k_db".into(),
+            (gain(2000.0, 3000.0) - gain(900.0, 1100.0)).into(),
+        );
     }
 }
 
@@ -671,7 +729,12 @@ fn main() {
     let o = parse_args();
     if o.list {
         for v in load_varieties(o.varieties.as_deref().expect("--varieties FILE")) {
-            println!("{} ({} stages, makeup {:+.2} dB)", v.name, v.stages.len(), v.makeup_db);
+            println!(
+                "{} ({} stages, makeup {:+.2} dB)",
+                v.name,
+                v.stages.len(),
+                v.makeup_db
+            );
         }
     } else if o.measure {
         measure(&o);

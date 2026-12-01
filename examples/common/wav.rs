@@ -92,7 +92,8 @@ pub fn read(path: impl AsRef<Path>) -> Result<(Vec<Vec<f32>>, u32), String> {
         return Err(format!("{}: not a RIFF/WAVE file", path.display()));
     }
     let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-    let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let u32_at =
+        |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     let mut pos = 12;
     let mut fmt: Option<(u16, u16, u32, u16)> = None; // tag, channels, rate, bits
     let mut data: Option<(usize, usize)> = None;
