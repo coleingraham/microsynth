@@ -103,9 +103,15 @@ pub fn read(path: impl AsRef<Path>) -> Result<(Vec<Vec<f32>>, u32), String> {
         let body = pos + 8;
         let end = (body + size).min(bytes.len());
         if id == b"fmt " {
+            if size < 16 || body + 16 > bytes.len() {
+                return Err(format!(
+                    "{}: fmt chunk too short ({size} bytes)",
+                    path.display()
+                ));
+            }
             let mut tag = u16_at(body);
             let bits = u16_at(body + 14);
-            if tag == 0xFFFE && size >= 40 {
+            if tag == 0xFFFE && size >= 40 && body + 26 <= bytes.len() {
                 tag = u16_at(body + 24); // the sub-format GUID's first two bytes
             }
             fmt = Some((tag, u16_at(body + 2), u32_at(body + 4), bits));
@@ -117,6 +123,15 @@ pub fn read(path: impl AsRef<Path>) -> Result<(Vec<Vec<f32>>, u32), String> {
     let (tag, nch, rate, bits) = fmt.ok_or("no fmt chunk")?;
     let (start, end) = data.ok_or("no data chunk")?;
     let nch = nch as usize;
+    if nch == 0 {
+        return Err(format!("{}: 0 channels", path.display()));
+    }
+    if !matches!((tag, bits), (1, 16) | (1, 24) | (1, 32) | (3, 32)) {
+        return Err(format!(
+            "{}: unsupported WAV format: tag {tag}, {bits} bits",
+            path.display()
+        ));
+    }
     let width = bits as usize / 8;
     let frames = (end - start) / (width * nch);
     let mut out = vec![Vec::with_capacity(frames); nch];

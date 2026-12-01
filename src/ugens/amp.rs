@@ -26,7 +26,8 @@
 //! - A non-finite input sample reads as 0, a non-finite parameter as its
 //!   default.
 //! - At the end of each block every `f64` filter or envelope state with
-//!   |s| < 1e-30 is flushed to 0, and a channel whose state has gone
+//!   |s| < 1e-30 is flushed to 0 (the tone stack zeroes its three states
+//!   together under 1e-20), and a channel whose state has gone
 //!   non-finite is reset to rest.
 //! - Zero input gives exactly zero output.
 //!
@@ -119,6 +120,9 @@ const ADAA_EPS: f64 = 1e-9;
 /// States below this magnitude are flushed to 0 at the end of each block.
 const FLUSH: f64 = 1e-30;
 
+/// The tone stack's three states are zeroed together once all are below this.
+const TONE_STACK_FLUSH: f64 = 1e-20;
+
 /// Low-pass corners and plate filters stay below this fraction of fs.
 const NYQ_CAP: f64 = 0.45;
 
@@ -134,6 +138,11 @@ const GRID_THRESHOLD: f64 = 0.5;
 const GRID_ATTACK_S: f64 = 0.002;
 /// The bias shift is clamped to `GRID_SHIFT_MIN ..= 0`.
 const GRID_SHIFT_MIN: f64 = -2.0;
+/// Corner of the plate's output coupling capacitor, a one-pole high-pass
+/// on the wet path, Hz (engineering choice: −0.25 dB at 41 Hz, the low E of
+/// a bass; it removes the DC the asymmetric curve rectifies, with a 16 ms
+/// time constant).
+const OUT_COUPLING_HZ: f64 = 10.0;
 
 // powerAmp
 /// Attack time constant of the supply-sag envelope, s (engineering choice).
@@ -461,12 +470,16 @@ impl Shaper for Crossover {
 }
 
 /// First-order ADAA state: the previous input and its antiderivative under
-/// the curve it was computed with.
+/// the curve it was computed with. While its shaper is bypassed the state
+/// tracks the input (`track`), so re-enabling it starts from the signal.
 #[derive(Clone, Copy)]
 struct Adaa<S: Shaper> {
     shape: S,
     u1: f64,
     f1: f64,
+    /// `f1` is not `F(u1)` yet (tracked while bypassed): computed on the
+    /// next `process`.
+    stale: bool,
 }
 
 impl<S: Shaper> Adaa<S> {
@@ -475,6 +488,7 @@ impl<S: Shaper> Adaa<S> {
             shape,
             u1: u0,
             f1: shape.big_f(u0),
+            stale: false,
         }
     }
 
@@ -484,15 +498,29 @@ impl<S: Shaper> Adaa<S> {
     fn set_shape(&mut self, shape: S) {
         if shape != self.shape {
             self.shape = shape;
-            self.f1 = shape.big_f(self.u1);
+            if !self.stale {
+                self.f1 = shape.big_f(self.u1);
+            }
         }
+    }
+
+    /// Follow the input while the shaper is bypassed (cheap: the
+    /// antiderivative is computed once, when the shaper is used again).
+    #[inline]
+    fn track(&mut self, u: f64) {
+        self.u1 = u;
+        self.stale = true;
     }
 
     #[inline]
     fn process(&mut self, u: f64, adaa: bool) -> f64 {
         if !adaa {
-            self.u1 = u;
+            self.track(u);
             return self.shape.f(u);
+        }
+        if self.stale {
+            self.f1 = self.shape.big_f(self.u1);
+            self.stale = false;
         }
         let fu = self.shape.big_f(u);
         let d = u - self.u1;
@@ -684,15 +712,17 @@ const AMP_OS: f32 = 4.0;
 ///
 /// ```text
 /// x → coupling HPF(hpf) → cathode shelf(cathode, cathodeDb) → × g_in → up ×L
-///   → per oversampled sample:  u = v + b0 + b;   y = ADAA_f(u) − f(b0);   update b
-///   → down → plate LPF(lpf) → × g_out → out = mix·out + (1 − mix)·x_delayed
+///   → per oversampled sample:  u = v + b0 + b;   y = ADAA_f(u) − f(b0 + b);   update b
+///   → down → plate LPF(lpf) → output coupling HPF (10 Hz) → × g_out
+///   → out = mix·out + (1 − mix)·x_delayed
 /// ```
 ///
 /// - `g_in = 10^(drive/20)`, `g_out = 10^(level/20)`.
 /// - Limits `Lp = 1 − 0.6·asym`, `Ln = 1 + 0.6·asym`.
 /// - `b0 = bias` is the static operating point: it adds a quadratic term,
-///   so the second harmonic grows with level. Subtracting `f(b0)` removes
-///   the static offset exactly.
+///   so the second harmonic grows with level. Subtracting `f(b0 + b)`, the
+///   static output at the current operating point, removes the static
+///   offset exactly: silence in gives silence out at any bias shift.
 /// - Grid conduction, a state `b` per channel at the oversampled rate
 ///   `fs_os = L·fs`:
 ///
@@ -704,9 +734,13 @@ const AMP_OS: f32 = 4.0;
 ///   ```
 ///
 ///   A loud onset pushes the operating point down: the stage grows more
-///   asymmetric, then recovers. The DC step this leaves is removed by the
-///   next stage's coupling high-pass or the power amp's transformer, as in
-///   an amplifier; a `tubeStage` alone passes it.
+///   asymmetric, then recovers. The plate voltage's static step that comes
+///   with the shift is behind the output coupling capacitor, so it is not
+///   in the output (it is subtracted with `f(b0 + b)`).
+/// - Output coupling: a one-pole high-pass at 10 Hz after the plate
+///   low-pass, on the wet path only, removes the DC the asymmetric curve
+///   rectifies from a signal (its time constant is 16 ms), so the stage
+///   ends a note with no DC left on its output.
 /// - `x_delayed` is the input delayed by the oversampler's latency, exactly
 ///   24 base samples for `os` > 1 and none for `os` 1, so `mix` blends
 ///   without combing. The high-pass and shelf are not on the dry path.
@@ -715,7 +749,9 @@ const AMP_OS: f32 = 4.0;
 /// `y[n] = a·(y[n−1] + x[n] − x[n−1])`, `a = exp(−2π·fc/fs)`. Cathode shelf:
 /// `H(s) = (s + ω0·G)/(s + ω0)`, `G = 10^(−cathodeDb/20)` (gain `G` at DC, 1
 /// at high frequency), bilinear with prewarp; `cathode` 0 bypasses it (a
-/// fully bypassed cathode).
+/// fully bypassed cathode). While bypassed the shelf's states follow its
+/// input, so switching it back on starts from the signal, not from stale
+/// values.
 ///
 /// | port | meaning | default | range (clamped) | read |
 /// |---|---|---|---|---|
@@ -724,8 +760,8 @@ const AMP_OS: f32 = 4.0;
 /// | `bias` | operating point `b0` | 0.2 | −0.9 … 0.9 | block |
 /// | `asym` | limit asymmetry | 0.2 | 0 … 0.8 | block |
 /// | `hpf` | coupling high-pass, Hz | 20 | 5 … 2000 | block |
-/// | `lpf` | plate low-pass, Hz | 12000 | 500 … 0.45·fs | block |
-/// | `cathode` | shelf corner, Hz (0 = bypass) | 0 | 0 … 2000 | block |
+/// | `lpf` | plate low-pass, Hz | 12000 | min(500, 0.45·fs) … 0.45·fs | block |
+/// | `cathode` | shelf corner, Hz (0 = bypass) | 0 | 0 … min(2000, 0.45·fs) | block |
 /// | `cathodeDb` | shelf depth, dB | 6 | 0 … 18 | block |
 /// | `block` | grid-conduction amount | 0.2 | 0 … 1 | block |
 /// | `recover` | bias recovery τ, s | 0.06 | 0.005 … 1 | block |
@@ -739,7 +775,7 @@ const AMP_OS: f32 = 4.0;
 /// later change is ignored.
 ///
 /// **State per channel:** the high-pass and shelf (x1, y1), the plate
-/// low-pass, the ADAA state, `b`, the oversampler rings and a 24-sample dry
+/// low-pass, the output coupling (x1, y1), the ADAA state, `b`, the oversampler rings and a 24-sample dry
 /// ring. **Memory:** about 3.9 kB per channel (rings sized for `os` 8 at
 /// `init`) plus 3.2 kB of shared filter taps, 11 kB per node; nothing
 /// allocates while rendering.
@@ -761,6 +797,8 @@ struct TubeChan {
     sh_x1: f64,
     sh_y1: f64,
     lp: f64,
+    oc_x1: f64,
+    oc_y1: f64,
     clip: Adaa<Clipper>,
     b: f64,
     drive_db: f64,
@@ -778,6 +816,8 @@ impl TubeChan {
             sh_x1: 0.0,
             sh_y1: 0.0,
             lp: 0.0,
+            oc_x1: 0.0,
+            oc_y1: 0.0,
             clip: Adaa::at_rest(Clipper { lp: 1.0, ln: 1.0 }, 0.0),
             b: 0.0,
             drive_db: f64::NAN,
@@ -795,13 +835,15 @@ impl TubeChan {
         self.sh_x1 = 0.0;
         self.sh_y1 = 0.0;
         self.lp = 0.0;
+        self.oc_x1 = 0.0;
+        self.oc_y1 = 0.0;
         self.clip = Adaa::at_rest(shape, b0);
         self.b = 0.0;
     }
 
     fn is_finite(&self) -> bool {
         [
-            self.hp_x1, self.hp_y1, self.sh_x1, self.sh_y1, self.lp, self.b,
+            self.hp_x1, self.hp_y1, self.sh_x1, self.sh_y1, self.lp, self.oc_x1, self.oc_y1, self.b,
         ]
         .iter()
         .all(|v| v.is_finite())
@@ -908,8 +950,8 @@ impl UGen for TubeStage {
         let bias = block_param(port(2), TUBE_BIAS, -0.9, 0.9);
         let asym = block_param(port(3), TUBE_ASYM, 0.0, 0.8);
         let hpf = block_param(port(4), TUBE_HPF, 5.0, 2000.0);
-        let lpf = block_param(port(5), TUBE_LPF, 500.0, top);
-        let cathode = block_param(port(6), TUBE_CATHODE, 0.0, 2000.0);
+        let lpf = block_param(port(5), TUBE_LPF, 500.0f64.min(top), top);
+        let cathode = block_param(port(6), TUBE_CATHODE, 0.0, 2000.0f64.min(top));
         let cathode_db = block_param(port(7), TUBE_CATHODE_DB, 0.0, 18.0);
         let block = block_param(port(8), TUBE_BLOCK, 0.0, 1.0);
         let recover = block_param(port(9), TUBE_RECOVER, 0.005, 1.0);
@@ -932,8 +974,8 @@ impl UGen for TubeStage {
         let fs_os = fs * l as f64;
         let hp_a = one_pole_a(hpf, fs);
         let lp_a = one_pole_a(lpf, fs);
+        let oc_a = one_pole_a(OUT_COUPLING_HZ, fs);
         let shelf = cathode_shelf(cathode, cathode_db, fs);
-        let f_b0 = shape.f(bias);
         let theta = GRID_THRESHOLD * shape.lp;
         let k_att = block * (1.0 - (-1.0 / (GRID_ATTACK_S * fs_os)).exp());
         let k_rec = (-1.0 / (recover * fs_os)).exp();
@@ -972,7 +1014,12 @@ impl UGen for TubeStage {
                         st.sh_y1 = y;
                         y
                     }
-                    None => hp,
+                    None => {
+                        // follow the input, so a re-enabled shelf starts from it
+                        st.sh_x1 = hp;
+                        st.sh_y1 = hp;
+                        hp
+                    }
                 };
 
                 let d = finite_or(read_input(drive_buf, ch, i, TUBE_DRIVE), TUBE_DRIVE)
@@ -985,7 +1032,7 @@ impl UGen for TubeStage {
 
                 let stage = |v: f64, st_clip: &mut Adaa<Clipper>, b: &mut f64| -> f64 {
                     let u = v + bias + *b;
-                    let y = st_clip.process(u, adaa) - f_b0;
+                    let y = st_clip.process(u, adaa) - shape.f(bias + *b);
                     let e = (u - bias - theta).max(0.0);
                     *b = ((*b - k_att * e) * k_rec).clamp(GRID_SHIFT_MIN, 0.0);
                     y
@@ -1003,7 +1050,11 @@ impl UGen for TubeStage {
                 };
 
                 st.lp += (1.0 - lp_a) * (w - st.lp);
-                let y = mix * (st.lp * g_out) + (1.0 - mix) * dry;
+                // output coupling capacitor
+                let oc = oc_a * (st.oc_y1 + st.lp - st.oc_x1);
+                st.oc_x1 = st.lp;
+                st.oc_y1 = oc;
+                let y = mix * (oc * g_out) + (1.0 - mix) * dry;
                 let y = y as f32;
                 *o = if y.is_finite() { y } else { 0.0 };
             }
@@ -1013,6 +1064,8 @@ impl UGen for TubeStage {
             st.sh_x1 = flush(st.sh_x1);
             st.sh_y1 = flush(st.sh_y1);
             st.lp = flush(st.lp);
+            st.oc_x1 = flush(st.oc_x1);
+            st.oc_y1 = flush(st.oc_y1);
             st.b = flush(st.b);
             if !st.is_finite() {
                 st.rest(shape, bias);
@@ -1036,10 +1089,10 @@ pub struct ToneStackParts {
     pub c3: f64,
 }
 
-/// The five `toneStack` models (`model` 0–4): `tweed`, `plexi`, `scoop`,
+/// The five `toneStack` models (`model` 0–4): `warm`, `forward`, `scoop`,
 /// `small`, `modern`. Published component values.
 pub const TONE_STACK_MODELS: [ToneStackParts; 5] = [
-    // 0 tweed
+    // 0 warm
     ToneStackParts {
         r1: 250e3,
         r2: 1e6,
@@ -1049,7 +1102,7 @@ pub const TONE_STACK_MODELS: [ToneStackParts; 5] = [
         c2: 20e-9,
         c3: 20e-9,
     },
-    // 1 plexi
+    // 1 forward
     ToneStackParts {
         r1: 220e3,
         r2: 1e6,
@@ -1217,19 +1270,22 @@ fn bilinear3(num: &[f64; 4], den: &[f64; 4], fs: f64) -> ([f64; 4], [f64; 4]) {
 /// to W; OUT unloaded. Treble and bass use the audio taper
 /// `T(k) = (81^k − 1)/80` (a modelling choice), mid is linear.
 ///
-/// Discretisation: bilinear with `c = 2·fs` and no prewarp (≤ 0.1 dB from
-/// the analog response to 8 kHz at 44.1 kHz), run as a third-order
+/// Discretisation: bilinear with `c = 2·fs` and no prewarp, run as a third-order
 /// transposed direct form II in `f64`. The coefficients are recomputed only
 /// when a knob or `model` changes; the filter state is kept across a change,
-/// so a knob moved mid-note may click.
+/// so a knob moved mid-note may click. The digital response is `H` at the
+/// warped frequency `2fs·tan(πf/fs)`; against the analog response it is
+/// within 0.04 dB to 2 kHz at 48 kHz, and the warping grows above that where
+/// the response is steep (0.17 dB at 4 kHz and 0.80 dB at 8 kHz for model 0
+/// with every knob at 0; 0.22 dB at 8 kHz for model 2 at noon).
 ///
 /// Output = makeup × H × `10^(level/20)`, the makeup a fixed constant per
 /// model ([`tone_stack_makeup`]): 0 dB at 1 kHz with the knobs at noon.
 ///
 /// | `model` | name | R1 | R2 | R3 | R4 | C1 | C2 | C3 | makeup |
 /// |---|---|---|---|---|---|---|---|---|---|
-/// | 0 | `tweed` | 250k | 1M | 25k | 56k | 250p | 20n | 20n | +12.45 dB |
-/// | 1 | `plexi` | 220k | 1M | 22k | 33k | 470p | 22n | 22n | +9.52 dB |
+/// | 0 | `warm` | 250k | 1M | 25k | 56k | 250p | 20n | 20n | +12.45 dB |
+/// | 1 | `forward` | 220k | 1M | 22k | 33k | 470p | 22n | 22n | +9.52 dB |
 /// | 2 | `scoop` | 250k | 250k | 10k | 100k | 120p | 100n | 47n | +24.33 dB |
 /// | 3 | `small` | 250k | 250k | 4.8k | 100k | 250p | 100n | 47n | +26.04 dB |
 /// | 4 | `modern` | 250k | 1M | 25k | 47k | 600p | 20n | 20n | +10.23 dB |
@@ -1243,7 +1299,9 @@ fn bilinear3(num: &[f64; 4], den: &[f64; 4], fs: f64) -> ([f64; 4], [f64; 4]) {
 /// | `model` | component set, rounded | 0 | 0 … 4 | block |
 /// | `level` | output gain, dB | 0 | −24 … 24 | block |
 ///
-/// **State per channel:** three `f64`. Linear, no latency.
+/// **State per channel:** three `f64`, zeroed together once all are under
+/// 1e-20 (instead of the per-value 1e-30 flush of the other stages). Linear,
+/// no latency.
 pub struct ToneStack {
     sample_rate: f64,
     key: Option<(usize, f64, f64, f64)>,
@@ -1344,8 +1402,12 @@ impl UGen for ToneStack {
                 let y = (y * gain) as f32;
                 *o = if y.is_finite() { y } else { 0.0 };
             }
-            for v in z.iter_mut() {
-                *v = flush(*v);
+            // the third-order recursion lingers for tens of seconds just above
+            // a per-value flush, so the three states go to 0 together once
+            // all are under TONE_STACK_FLUSH (inaudible: the output is z[0]
+            // times a gain of at most a few tens)
+            if z.iter().all(|v| v.abs() < TONE_STACK_FLUSH) {
+                *z = [0.0; 3];
             }
             if !z.iter().all(|v| v.is_finite()) {
                 *z = [0.0; 3];
@@ -1397,8 +1459,12 @@ const PA_LEVEL: f32 = 0.0;
 /// - With `asym` 0 and `xover` 0 the stage is exactly odd-symmetric (only
 ///   odd harmonics). `xover` 0 skips the crossover shaper (its ADAA form of
 ///   the identity would be a half-sample average).
-/// - Crossover distortion adds high odd harmonics at *low* levels: with
-///   `xover` > 0 the THD at −40 dBFS can exceed that at −30 dBFS.
+/// - Crossover distortion adds high odd harmonics at *low* levels, so with
+///   `xover` > 0 the THD can fall as the level rises: at `xover` 0.5 and the
+///   default 6 dB drive it peaks near −20 dBFS and falls by about 7 dB to
+///   −12 dBFS (the crossover region is 0.05 wide), before clipping takes
+///   over. While `xover` is 0 the shaper's state follows its input, so
+///   automating it back on does not step.
 /// - The transformer's saturation runs at the base rate: its input is
 ///   band-limited below 100 Hz, so its aliasing is negligible.
 /// - The tremolo multiplies the input, so silence in gives silence out; its
@@ -1448,6 +1514,9 @@ struct PowerChan {
     pres: BqState,
     drive_db: f64,
     g_in: f64,
+    /// `f(bA)` on the current curve, and the curve and `bA` it is for.
+    f_ba: f64,
+    ba_key: (Clipper, f64),
 }
 
 impl PowerChan {
@@ -1472,6 +1541,14 @@ impl PowerChan {
             pres: BqState::default(),
             drive_db: f64::NAN,
             g_in: 1.0,
+            f_ba: 0.0,
+            ba_key: (
+                Clipper {
+                    lp: f64::NAN,
+                    ln: f64::NAN,
+                },
+                f64::NAN,
+            ),
         }
     }
 
@@ -1487,6 +1564,13 @@ impl PowerChan {
         self.lpf = 0.0;
         self.res = BqState::default();
         self.pres = BqState::default();
+        self.ba_key = (
+            Clipper {
+                lp: f64::NAN,
+                ln: f64::NAN,
+            },
+            f64::NAN,
+        );
     }
 
     fn is_finite(&self) -> bool {
@@ -1634,7 +1718,12 @@ impl UGen for PowerAmp {
         let hpf = Bq::hpf(XFMR_HPF_HZ, XFMR_HPF_Q, fs);
         let lpf_a = one_pole_a(XFMR_LPF_HZ.min(NYQ_CAP * fs), fs);
         let res = Bq::peak(res_hz, RESONANCE_Q, resonance, fs);
-        let pres = Bq::high_shelf(PRESENCE_HZ, presence, fs);
+        // a section above 0.45·fs is skipped (it would be unstable)
+        let pres = if PRESENCE_HZ <= NYQ_CAP * fs {
+            Bq::high_shelf(PRESENCE_HZ, presence, fs)
+        } else {
+            Bq::IDENTITY
+        };
         let dphi = trem_rate / fs;
         let use_xover = xshape.k > 0.0;
         let adaa = self.adaa_enabled();
@@ -1652,7 +1741,11 @@ impl UGen for PowerAmp {
                 let x = if x.is_finite() { x as f64 } else { 0.0 };
 
                 // tremolo
-                let g_t = 1.0 - trem_depth * 0.5 * (1.0 - (TAU * st.phase).cos());
+                let g_t = if trem_depth > 0.0 {
+                    1.0 - trem_depth * 0.5 * (1.0 - (TAU * st.phase).cos())
+                } else {
+                    1.0
+                };
                 st.phase += dphi;
                 if st.phase >= 1.0 {
                     st.phase -= 1.0;
@@ -1667,7 +1760,11 @@ impl UGen for PowerAmp {
                     ln: ls,
                 };
                 st.clip.set_shape(shape);
-                let f_ba = shape.f(b_a);
+                if (shape, b_a) != st.ba_key {
+                    st.ba_key = (shape, b_a);
+                    st.f_ba = shape.f(b_a);
+                }
+                let f_ba = st.f_ba;
 
                 let d =
                     finite_or(read_input(drive_buf, ch, i, PA_DRIVE), PA_DRIVE).clamp(-24.0, 36.0);
@@ -1678,7 +1775,13 @@ impl UGen for PowerAmp {
                 let v = x * st.g_in * g_t * g_s;
 
                 let stage = |v: f64, xo: &mut Adaa<Crossover>, cl: &mut Adaa<Clipper>| {
-                    let c = if use_xover { xo.process(v, adaa) } else { v };
+                    let c = if use_xover {
+                        xo.process(v, adaa)
+                    } else {
+                        // bypassed: keep the state on the signal for a later re-enable
+                        xo.track(v);
+                        v
+                    };
                     cl.process(c + b_a, adaa) - f_ba
                 };
                 let p = if l == 1 {
@@ -1825,11 +1928,15 @@ fn cabinet_sections(model: usize, fs: f64) -> ([Bq; CAB_MAX_SECTIONS], usize, f6
     let v = &CABINET_VOICINGS[model.min(4)];
     let mut bq = [Bq::IDENTITY; CAB_MAX_SECTIONS];
     let mut m1k = 1.0;
+    let top = NYQ_CAP * fs;
     for (k, s) in v.sections.iter().enumerate() {
+        // low-pass corners are capped at 0.45·fs; any other section above it
+        // is skipped (at low sample rates a peak above it would be unstable)
         bq[k] = match *s {
-            Hp(f, q) => Bq::hpf(f, q, fs),
-            Lp(f, q) => Bq::lpf(f.min(NYQ_CAP * fs), q, fs),
-            Pk(f, q, g) => Bq::peak(f, q, g, fs),
+            Hp(f, q) if f <= top => Bq::hpf(f, q, fs),
+            Lp(f, q) => Bq::lpf(f.min(top), q, fs),
+            Pk(f, q, g) if f <= top => Bq::peak(f, q, g, fs),
+            _ => Bq::IDENTITY,
         };
         m1k *= bq[k].mag(1000.0, fs);
     }
@@ -1857,8 +1964,10 @@ pub fn cabinet_response(model: usize, f: f64, fs: f64) -> f64 {
 ///
 /// The sections are least-squares fits to these curves (maximum error
 /// 0.5–1.9 dB over the target span at 48 and 44.1 kHz, see
-/// [`CABINET_VOICINGS`]); low-pass corners are capped at 0.45·fs. Linear,
-/// no latency, no cone breakup.
+/// [`CABINET_VOICINGS`]); low-pass corners are capped at 0.45·fs, and any
+/// other section (or shelf) above 0.45·fs is skipped, so the cascade stays
+/// stable at low sample rates (at 8 kHz a voicing loses its top peaks).
+/// Linear, no latency, no cone breakup.
 ///
 /// | port | meaning | default | range (clamped) | read |
 /// |---|---|---|---|---|
@@ -1945,12 +2054,13 @@ impl UGen for Cabinet {
             self.model = Some(model);
         }
         if self.shelf_key != Some((bright, low)) {
-            self.low = if low != 0.0 {
+            let top = NYQ_CAP * fs;
+            self.low = if low != 0.0 && CAB_LOW_HZ <= top {
                 Bq::low_shelf(CAB_LOW_HZ, low, fs)
             } else {
                 Bq::IDENTITY
             };
-            self.bright = if bright != 0.0 {
+            self.bright = if bright != 0.0 && CAB_BRIGHT_HZ <= top {
                 Bq::high_shelf(CAB_BRIGHT_HZ, bright, fs)
             } else {
                 Bq::IDENTITY

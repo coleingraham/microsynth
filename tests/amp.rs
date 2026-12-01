@@ -96,3 +96,60 @@ fn a_panned_voice_keeps_the_far_channel_silent() {
     }
     assert!(l > 0.01);
 }
+
+/// A voice that ends in a lone `tubeStage` leaves no DC: the stage's output
+/// coupling removes the rectified DC, and the grid-conduction shift leaves no
+/// static offset. Rendered without freeing, the output is under −80 dBFS
+/// from 150 ms after the note's end; at the free (which comes as the envelope
+/// ends) the step cut off is the output coupling's tail of the note's
+/// rectified DC: under −60 dBFS at the defaults and under −25 dBFS at the
+/// most blocking a stage can do (`block` 1, `recover` 1 s, drive 24 dB),
+/// where a held DC of about −1.2 (+1.6 dBFS) was cut before.
+#[test]
+fn a_voice_ending_in_a_tube_stage_is_freed_without_dc() {
+    for (label, tube, bound) in [
+        ("defaults", "tubeStage sig 12.0", -60.0),
+        (
+            "block 1, recover 1, drive 24",
+            "tubeStage sig 24.0 0.2 0.2 20.0 12000.0 0.0 6.0 1.0 1.0",
+            -25.0,
+        ),
+    ] {
+        let src = format!(
+            "synthdef t freq=110.0 =\n  let sig = blSaw freq * perc 0.002 0.2 * 0.5\n  {tube}\n"
+        );
+        let (y, freed) = render(&src, 3.0);
+        let b = freed.unwrap_or_else(|| panic!("{label}: the voice was never freed"));
+        let step = 20.0 * (y[(b + 1) * BLOCK - 1].abs().max(1e-12) as f64).log10();
+        let held = render_unfreed(&src, 0.6);
+        let after = held[(0.35 * SR) as usize..]
+            .iter()
+            .fold(0.0f32, |a, v| a.max(v.abs()));
+        let after_db = 20.0 * (after.max(1e-12) as f64).log10();
+        println!(
+            "{label}: freed after block {b}; step at the free {step:.1} dBFS; unfreed, from 0.35 s: {after_db:.1} dBFS"
+        );
+        assert!(step < bound, "{label}: step at the free {step:.1} dBFS");
+        assert!(
+            after_db < -80.0,
+            "{label}: {after_db:.1} dBFS after the note"
+        );
+    }
+}
+
+/// Render a def as the sink without reaping done synths.
+fn render_unfreed(src: &str, secs: f32) -> Vec<f32> {
+    let def = compile_one(src);
+    let mut engine = Engine::new(EngineConfig {
+        sample_rate: SR,
+        block_size: BLOCK,
+    });
+    let synth = engine.instantiate_synthdef(&def);
+    engine.graph_mut().set_sink(synth.output_node());
+    engine.prepare();
+    let mut out = vec![];
+    for _ in 0..(secs * SR / BLOCK as f32) as usize {
+        out.extend_from_slice(engine.render().expect("a sink is set").channel(0).samples());
+    }
+    out
+}

@@ -396,6 +396,9 @@ const KEYS_TREMOLO: &[StageSpec] = &[
 
 const DI_CAB: &[StageSpec] = &[("cabinet", &[("model", 0.0)])];
 
+/// A lone tubeStage (no later coupling high-pass, no cabinet).
+const TUBE_ONLY: &[StageSpec] = &[("tubeStage", &[("drive", 6.0)])];
+
 const VARIETIES: &[(&str, &[StageSpec])] = &[
     ("clean-chime", CLEAN_CHIME),
     ("edge-breakup", EDGE_BREAKUP),
@@ -404,6 +407,7 @@ const VARIETIES: &[(&str, &[StageSpec])] = &[
     ("bass-warm", BASS_WARM),
     ("keys-tremolo", KEYS_TREMOLO),
     ("di-cab", DI_CAB),
+    ("tube-only", TUBE_ONLY),
 ];
 
 /// Every distinct stage of every variety, plus each kind at its defaults.
@@ -1132,40 +1136,35 @@ fn output_stays_bounded() {
 }
 
 /// After a 0 dBFS burst stops, the output is under −120 dBFS within 1 s,
-/// for every stage at every variety's settings and for every chain. One
-/// measured exception: a `tubeStage` alone passes its grid-conduction bias
-/// shift as a DC tail that decays with τ = `recover` (the next stage's
-/// coupling high-pass removes it, so every chain meets the 1 s bound); a
-/// lone `tubeStage` is checked at max(1 s, 15·`recover`).
+/// for every stage at every variety's settings (a lone `tubeStage`
+/// included: its output coupling removes the rectified DC, and the
+/// grid-conduction shift leaves no static offset) and for every chain.
 #[test]
 fn output_decays_after_a_burst() {
     let n_burst = 24000;
     let mut x = sine(F_TEST, 1.0, n_burst);
     x.extend(core::iter::repeat_n(0.0, 72000));
-    let check = |name: String, y: &[f32], after_s: f64| {
-        let tail = n_burst + (after_s * SR) as usize;
+    let tail = n_burst + 48000;
+    let check = |name: String, y: &[f32]| {
         let m = y[tail..].iter().fold(0.0f32, |a, v| a.max(v.abs()));
         std::println!("decay {name}: {:.1} dBFS", db(m as f64));
         assert!(
             (m as f64) < 1e-6,
-            "{name}: {:.1} dBFS after {after_s} s",
+            "{name}: {:.1} dBFS after 1 s",
             db(m as f64)
         );
     };
     for s in all_stage_settings() {
-        let recover =
-            s.1.iter()
-                .find(|(n, _)| *n == "recover")
-                .map_or(TUBE_RECOVER, |(_, v)| *v) as f64;
-        let after = if s.0 == "tubeStage" {
-            (15.0 * recover).max(1.0)
-        } else {
-            1.0
-        };
-        check(std::format!("{s:?}"), &run_stage(&s, &x), after);
+        check(std::format!("{s:?}"), &run_stage(&s, &x));
     }
+    // the most blocking a lone stage can do: block 1, recover 1 s, drive 24
+    let hard: StageSpec = (
+        "tubeStage",
+        &[("block", 1.0), ("recover", 1.0), ("drive", 24.0)],
+    );
+    check(std::format!("{hard:?}"), &run_stage(&hard, &x));
     for (name, chain) in VARIETIES {
-        check(String::from(*name), &run_chain(chain, &x), 1.0);
+        check(String::from(*name), &run_chain(chain, &x));
     }
 }
 
@@ -1183,35 +1182,178 @@ fn varieties_have_no_dc() {
     }
 }
 
-/// 10 s of silence after a burst take no longer than 10 s of noise through
-/// `high-gain-tight` (subnormals would slow the silence). Release only.
+/// After a burst, a long silence brings every state of every stage to rest
+/// exactly (subnormals flushed, every filter and envelope state 0, every
+/// ADAA state at its operating point, every ring 0), so silence costs no
+/// subnormal arithmetic. Deterministic; runs in debug too.
 #[test]
-fn silence_is_not_slower_than_noise() {
-    if cfg!(debug_assertions) {
-        return;
+fn silence_brings_every_state_to_rest() {
+    let mut x = sine(F_TEST, 1.0, 24000);
+    x.extend(core::iter::repeat_n(0.0, 14 * 48000)); // the slowest decay: sag, τ 0.15 s
+    for s in stages_of("tubeStage") {
+        let mut n = Node::new(Box::new(TubeStage::new()), s.1, SR);
+        run_mono(core::slice::from_mut(&mut n), &x);
+        let bias =
+            s.1.iter()
+                .find(|(k, _)| *k == "bias")
+                .map_or(TUBE_BIAS, |(_, v)| *v) as f64;
+        for c in &n.ugen.chans {
+            let f = [
+                c.hp_x1, c.hp_y1, c.sh_x1, c.sh_y1, c.lp, c.oc_x1, c.oc_y1, c.b,
+            ];
+            assert!(f.iter().all(|v| *v == 0.0), "{s:?}: {f:?}");
+            assert!(
+                c.clip.u1 == bias.clamp(-0.9, 0.9),
+                "{s:?}: u1 {}",
+                c.clip.u1
+            );
+            assert!(
+                c.os.up.iter().chain(&c.os.down).all(|v| *v == 0.0),
+                "{s:?}: rings"
+            );
+            assert!(c.dry.iter().all(|v| *v == 0.0), "{s:?}: dry ring");
+        }
     }
-    let n = 480000;
-    let mut burst = sine(F_TEST, 1.0, 24000);
-    burst.extend(core::iter::repeat_n(0.0, n));
-    let noisy: Vec<f32> = noise(24000 + n, 3).iter().map(|v| v * 0.3).collect();
-    let time = |x: &[f32]| {
-        let mut nodes: Vec<Node> = HIGH_GAIN_TIGHT
-            .iter()
-            .map(|s| Node::from_spec(s, SR))
-            .collect();
-        run_mono(&mut nodes, &x[..24000]);
-        let t = std::time::Instant::now();
-        run_mono(&mut nodes, &x[24000..]);
-        t.elapsed().as_secs_f64()
-    };
-    // interleaved, best of five each: the other tests run in parallel
-    let (mut ts, mut tn) = (f64::MAX, f64::MAX);
-    for _ in 0..5 {
-        ts = ts.min(time(&burst));
-        tn = tn.min(time(&noisy));
+    for s in stages_of("powerAmp") {
+        let mut n = Node::new(Box::new(PowerAmp::new()), s.1, SR);
+        run_mono(core::slice::from_mut(&mut n), &x);
+        for c in &n.ugen.chans {
+            let f = [
+                c.env, c.y_prev, c.xl, c.lpf, c.hpf.z1, c.hpf.z2, c.res.z1, c.res.z2, c.pres.z1,
+                c.pres.z2, c.xover.u1,
+            ];
+            assert!(f.iter().all(|v| *v == 0.0), "{s:?}: {f:?}");
+            assert!(
+                c.os.up.iter().chain(&c.os.down).all(|v| *v == 0.0),
+                "{s:?}: rings"
+            );
+        }
     }
-    std::println!("10 s silence {ts:.3} s, 10 s noise {tn:.3} s");
-    assert!(ts <= tn * 1.1, "silence {ts} s vs noise {tn} s");
+    for s in stages_of("toneStack") {
+        let mut n = Node::new(Box::new(ToneStack::new()), s.1, SR);
+        run_mono(core::slice::from_mut(&mut n), &x);
+        assert!(
+            n.ugen.chans.iter().flatten().all(|v| *v == 0.0),
+            "{s:?}: {:?}",
+            n.ugen.chans
+        );
+    }
+    for s in stages_of("cabinet") {
+        let mut n = Node::new(Box::new(Cabinet::new()), s.1, SR);
+        run_mono(core::slice::from_mut(&mut n), &x);
+        assert!(
+            n.ugen
+                .chans
+                .iter()
+                .flatten()
+                .all(|z| z.z1 == 0.0 && z.z2 == 0.0),
+            "{s:?}"
+        );
+    }
+}
+
+/// A block-rate parameter automated per block: run `x` through one node,
+/// with `port`'s value given per block by `value(block index)`.
+fn run_automated<U: UGen>(
+    ugen: U,
+    params: &[(&str, f32)],
+    port: &str,
+    value: impl Fn(usize) -> f32,
+    x: &[f32],
+) -> Vec<f32> {
+    let mut node = Node::new(Box::new(ugen), params, SR);
+    let names: Vec<&str> = node.ugen.spec().inputs.iter().map(|p| p.name).collect();
+    let k = names.iter().position(|n| *n == port).unwrap();
+    let mut out = vec![];
+    for (b, chunk) in x.chunks(BLOCK).enumerate() {
+        let mut buf = AudioBuffer::new(1, chunk.len());
+        buf.channel_mut(0).samples_mut().copy_from_slice(chunk);
+        let v = vec![value(b); chunk.len()];
+        let o = node.block(&buf, &[(k, &v)]);
+        out.extend_from_slice(o.channel(0).samples());
+    }
+    out
+}
+
+/// A loud passage with a shaper on, then the shaper bypassed while the
+/// signal turns quiet, then on again: on re-enabling, the output follows the
+/// always-on render within the shape change itself (a stale state, left over
+/// from the loud passage, would spike). `powerAmp`'s crossover (`xover` 0 →
+/// 0.5) and `tubeStage`'s cathode shelf (`cathode` 0 → 500 Hz).
+#[test]
+fn a_bypassed_shaper_reenables_without_a_spike() {
+    let n = 48 * BLOCK;
+    let loud = 16 * BLOCK;
+    let on_again = 32 * BLOCK;
+    let x: Vec<f32> = (0..n)
+        .map(|i| {
+            let a = if i < loud { 0.9 } else { 0.02 };
+            (a * (TAU * 220.0 * i as f64 / SR).sin()) as f32
+        })
+        .collect();
+    let first = loud / BLOCK;
+    let back = on_again / BLOCK;
+    for (kind, port, on) in [
+        ("powerAmp", "xover", 0.5f32),
+        ("tubeStage", "cathode", 500.0),
+    ] {
+        let toggled = |b: usize| if (first..back).contains(&b) { 0.0 } else { on };
+        let run = |f: &dyn Fn(usize) -> f32| -> Vec<f32> {
+            if kind == "powerAmp" {
+                run_automated(PowerAmp::new(), &[], port, f, &x)
+            } else {
+                run_automated(TubeStage::new(), &[("cathodeDb", 18.0)], port, f, &x)
+            }
+        };
+        let y = run(&toggled);
+        let y_on = run(&|_| on);
+        let y_off = run(&|b| if b < first { on } else { 0.0 });
+        let w = on_again..on_again + 64;
+        let dev = w
+            .clone()
+            .map(|i| (y[i] - y_on[i]).abs())
+            .fold(0.0f32, f32::max);
+        let shape = w.map(|i| (y_off[i] - y_on[i]).abs()).fold(0.0f32, f32::max);
+        std::println!("{kind} {port} re-enable: deviation {dev:.2e}, shape change {shape:.2e}");
+        assert!(
+            dev <= 1.5 * shape + 1e-6,
+            "{kind}: re-enable deviation {dev} vs shape change {shape}"
+        );
+    }
+}
+
+/// Low sample rates: every cabinet voicing (with its shelves at ±6 dB) has a
+/// bounded, decaying impulse response at 8 kHz and 11.025 kHz (sections above
+/// 0.45·fs are skipped), and the nonlinear stages run there without a panic.
+#[test]
+fn low_sample_rates_stay_stable() {
+    for fs in [8000.0, 11025.0] {
+        for model in 0..5 {
+            for (bright, low) in [(0.0, 0.0), (6.0, 6.0), (-6.0, -6.0)] {
+                let p: Vec<(&str, f32)> =
+                    vec![("model", model as f32), ("bright", bright), ("low", low)];
+                let mut node = Node::new(Box::new(Cabinet::new()), &p, fs);
+                let mut x = vec![0.0f32; 16384];
+                x[0] = 1.0;
+                let h = run_mono(core::slice::from_mut(&mut node), &x);
+                let peak = h.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                let tail = h[12000..].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                assert!(
+                    h.iter().all(|v| v.is_finite()) && peak < 10.0 && tail < 1e-6,
+                    "cabinet {model} at {fs} Hz (bright {bright}, low {low}): peak {peak}, tail {tail}"
+                );
+            }
+        }
+        let x = sine(440.0, 0.5, 4096);
+        for ugen in [
+            Box::new(TubeStage::new()) as Box<dyn UGen>,
+            Box::new(PowerAmp::new()),
+        ] {
+            let mut node = Node::new(ugen, &[], fs);
+            let y = run_mono(core::slice::from_mut(&mut node), &x);
+            assert!(y.iter().all(|v| v.is_finite() && v.abs() < 20.0));
+        }
+    }
 }
 
 // ======================================================== blocking, latency

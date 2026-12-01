@@ -14,7 +14,12 @@
 //! cargo run --release --example amp_render -- --varieties varieties.json --list
 //! ```
 //!
-//! **Varieties file.** JSON: `{"varieties": [{"name", "stages": [{"kind",
+//! **Varieties file.** No file ships with the crate: the caller supplies
+//! one (a host project keeps its tuned varieties in its own repository). A
+//! minimal one runs the four stages at their defaults:
+//! `{"varieties": [{"name": "amp", "stages": [{"kind": "tubeStage"},
+//! {"kind": "toneStack"}, {"kind": "powerAmp"}, {"kind": "cabinet"}]}]}`.
+//! JSON: `{"varieties": [{"name", "stages": [{"kind",
 //! "params": {port: value}}], "makeup_db"}]}`. A variety's makeup is added to
 //! its last stage's `level`. A `chain.json` holds one such object
 //! (`stages`, optional `makeup_db`).
@@ -359,7 +364,10 @@ fn render_file(o: &Opts) {
         panic!("usage: amp_render <variety|chain.json> in.wav out.wav [options]")
     };
     let chain = resolve_chain(o, what);
-    let (mut x, sr) = wav::read(inp).unwrap_or_else(|e| panic!("{e}"));
+    let (mut x, sr) = wav::read(inp).unwrap_or_else(|e| {
+        eprintln!("amp_render: {e}");
+        std::process::exit(1)
+    });
     let sr = sr as f32;
     x.truncate(2);
     let in_db = gated_rms_db(&x, sr);
