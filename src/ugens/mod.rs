@@ -11,6 +11,9 @@
 //! - `envelopes`: Line, XLine, Perc, ExpPerc, ASR, ADSR
 //! - `delay`: Delay, FeedbackDelay
 //! - `distortion`: SoftClip, Overdrive, WaveFolder
+//! - `amp`: TubeStage, ToneStack, PowerAmp, Cabinet (guitar, bass and keyboard
+//!   amplification: oversampled antialiased tube stages, the passive tone
+//!   stack, the output stage, a parametric speaker cabinet)
 //! - `steepen`: Steepen (waveform steepening in a bore: brass brightening with a
 //!   smooth harmonic envelope)
 //! - `modulation`: Chorus, Flanger, Phaser, WowFlutter
@@ -60,6 +63,7 @@
 #[macro_use]
 mod macros;
 
+pub mod amp;
 pub mod bitcrush;
 pub mod bl_oscillators;
 pub mod bus;
@@ -95,6 +99,7 @@ pub mod utility;
 pub mod wavetable;
 
 // Re-export everything for convenience.
+pub use amp::*;
 pub use bitcrush::*;
 pub use bl_oscillators::*;
 pub use bus::*;
@@ -232,6 +237,12 @@ pub fn register_builtins(reg: &mut UGenRegistry) {
     reg.register_spec("softClip", || Box::new(SoftClip::new()));
     reg.register_spec("overdrive", || Box::new(Overdrive::new()));
     reg.register_spec("waveFolder", || Box::new(WaveFolder::new()));
+
+    // -- Guitar and keyboard amplification --
+    reg.register_spec("tubeStage", || Box::new(TubeStage::new()));
+    reg.register_spec("toneStack", || Box::new(ToneStack::new()));
+    reg.register_spec("powerAmp", || Box::new(PowerAmp::new()));
+    reg.register_spec("cabinet", || Box::new(Cabinet::new()));
 
     // -- Waveform steepening --
     reg.register_spec("steepen", || Box::new(Steepen::new()));
