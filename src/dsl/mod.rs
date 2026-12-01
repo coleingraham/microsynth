@@ -438,6 +438,36 @@
 //!   waveFolder fm 3.0 0.0
 //! ```
 //!
+//! ## Guitar and Keyboard Amplification
+//!
+//! | Name | Inputs | Description |
+//! |------|--------|-------------|
+//! | `tubeStage` | `in`, `drive`, `bias`, `asym`, `hpf`, `lpf`, `cathode`, `cathodeDb`, `block`, `recover`, `level`, `mix`, `os` | One triode gain stage: oversampled, antialiased asymmetric soft clipper between a coupling high-pass, a cathode shelf and a plate low-pass, with a grid-conduction bias shift and a 10 Hz output coupling high-pass |
+//! | `toneStack` | `in`, `bass`, `mid`, `treble`, `model`, `level` | The passive three-knob tone stack (five component sets), with a fixed makeup so the knobs change tone, not level, at 1 kHz |
+//! | `powerAmp` | `in`, `drive`, `asym`, `xover`, `sag`, `sagTime`, `xfmr`, `resonance`, `resHz`, `presence`, `tremRate`, `tremDepth`, `level`, `os` | Output stage: push-pull to single-ended clipping, crossover, supply sag, transformer saturation, speaker resonance and presence, bias tremolo |
+//! | `cabinet` | `in`, `model`, `bright`, `low`, `level` | Parametric speaker cabinet: five voicings (`closed-4x12`, `open-1x12`, `open-2x12-dark`, `bass-4x10`, `bass-1x15`) |
+//!
+//! An amplifier is a chain of these stages. `tubeStage` and `powerAmp`
+//! oversample (`os`, default 4) and delay their signal by 24 samples: blend
+//! dry signal with `tubeStage`'s latency-matched `mix`, not by summing with
+//! the undelayed input. Defaults: `tubeStage` drive 12 dB, bias 0.2, asym
+//! 0.2, hpf 20 Hz, lpf 12 kHz, cathode 0 (bypass), cathodeDb 6, block 0.2,
+//! recover 0.06 s, level 0 dB, mix 1, os 4; `toneStack` knobs 0.5, model 0,
+//! level 0; `powerAmp` drive 6 dB, asym 0, xover 0.1, sag 0.3, sagTime 0.15
+//! s, xfmr 0.2, resonance 3 dB at resHz 100, presence 3 dB, tremRate 5 Hz,
+//! tremDepth 0, level 0, os 4; `cabinet` model 0, bright 0, low 0, level 0.
+//!
+//! ```text
+//! cabinet (tubeStage sig 12.0) 1.0      -- one stage into the open 1x12
+//!
+//! -- a small clean amplifier
+//! synthdef cleanAmp freq=196.0 gate=1.0 =
+//!   let sig = blSaw freq * asr gate 0.005 0.3 * 0.3
+//!   let pre = tubeStage sig 8.0 0.15 0.1 20.0 14000.0 0.0 6.0 0.1
+//!   let ts = toneStack pre 0.45 0.5 0.65 2.0
+//!   cabinet (powerAmp ts 0.0 0.0 0.05 0.15) 1.0
+//! ```
+//!
 //! ## Waveform Steepening
 //!
 //! | Name | Inputs | Description |

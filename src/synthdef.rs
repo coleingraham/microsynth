@@ -332,6 +332,13 @@ const SILENCE_PASS_THROUGH: &[&str] = &[
     // a few milliseconds of delay at most (its rings hold only the
     // largest time shift), so its input's silence reaches its output
     "Steepen",
+    // amplifier stages: an oversampled stage holds 24 samples of filter
+    // history; `TubeStage`'s output coupling leaves at most a 16 ms
+    // decaying tail after its input stops
+    "TubeStage",
+    "ToneStack",
+    "PowerAmp",
+    "Cabinet",
     "StereoWidth",
     "Pan2",
     "Mix",
