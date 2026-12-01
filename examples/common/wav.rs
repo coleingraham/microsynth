@@ -81,3 +81,62 @@ fn encode<C: AsRef<[f32]>>(
 
     buf
 }
+
+/// Read a RIFF/WAVE file: 16-, 24- or 32-bit PCM, or 32-bit IEEE float
+/// (plain or `WAVE_FORMAT_EXTENSIBLE`), any channel count. Returns the
+/// channels (de-interleaved, scaled to ±1) and the sample rate.
+pub fn read(path: impl AsRef<Path>) -> Result<(Vec<Vec<f32>>, u32), String> {
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(format!("{}: not a RIFF/WAVE file", path.display()));
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    let mut pos = 12;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None; // tag, channels, rate, bits
+    let mut data: Option<(usize, usize)> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32_at(pos + 4) as usize;
+        let body = pos + 8;
+        let end = (body + size).min(bytes.len());
+        if id == b"fmt " {
+            let mut tag = u16_at(body);
+            let bits = u16_at(body + 14);
+            if tag == 0xFFFE && size >= 40 {
+                tag = u16_at(body + 24); // the sub-format GUID's first two bytes
+            }
+            fmt = Some((tag, u16_at(body + 2), u32_at(body + 4), bits));
+        } else if id == b"data" {
+            data = Some((body, end));
+        }
+        pos = body + size + (size & 1);
+    }
+    let (tag, nch, rate, bits) = fmt.ok_or("no fmt chunk")?;
+    let (start, end) = data.ok_or("no data chunk")?;
+    let nch = nch as usize;
+    let width = bits as usize / 8;
+    let frames = (end - start) / (width * nch);
+    let mut out = vec![Vec::with_capacity(frames); nch];
+    for f in 0..frames {
+        for (c, ch) in out.iter_mut().enumerate() {
+            let i = start + (f * nch + c) * width;
+            let v = match (tag, bits) {
+                (1, 16) => i16::from_le_bytes([bytes[i], bytes[i + 1]]) as f32 / 32768.0,
+                (1, 24) => {
+                    let x = i32::from_le_bytes([0, bytes[i], bytes[i + 1], bytes[i + 2]]) >> 8;
+                    x as f32 / 8_388_608.0
+                }
+                (1, 32) => {
+                    i32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as f32
+                        / 2_147_483_648.0
+                }
+                (3, 32) => f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]),
+                _ => return Err(format!("unsupported WAV format: tag {tag}, {bits} bits")),
+            };
+            ch.push(v);
+        }
+    }
+    Ok((out, rate))
+}
