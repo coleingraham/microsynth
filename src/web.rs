@@ -1324,6 +1324,25 @@ pub unsafe extern "C" fn ms_spawn_voice_on_routing_bus_named(
     bus_name_ptr: *const u8,
     bus_name_len: usize,
 ) -> u64 {
+    let id = unsafe { spawn_on_routing_bus_named(name_ptr, name_len, bus_name_ptr, bus_name_len) };
+    // A seed from `ms_set_next_noise_seed` belongs to this call only, however
+    // the spawn ended.
+    if let Some(engine) = unsafe { ENGINE.get_mut() }.as_mut() {
+        engine.clear_next_noise_seed();
+    }
+    id
+}
+
+/// The spawn behind [`ms_spawn_voice_on_routing_bus_named`].
+///
+/// # Safety
+/// As for [`ms_spawn_voice_on_routing_bus_named`].
+unsafe fn spawn_on_routing_bus_named(
+    name_ptr: *const u8,
+    name_len: usize,
+    bus_name_ptr: *const u8,
+    bus_name_len: usize,
+) -> u64 {
     let name =
         match core::str::from_utf8(unsafe { core::slice::from_raw_parts(name_ptr, name_len) }) {
             Ok(s) => s,
@@ -1363,6 +1382,26 @@ pub unsafe extern "C" fn ms_spawn_voice_on_routing_bus_named(
             voice_id.0
         }
         None => 0,
+    }
+}
+
+/// Seed the noise of the NEXT voice spawned onto a routing bus
+/// (`ms_spawn_voice_on_routing_bus_named` and its `_at` form) with `seed`,
+/// instead of the engine's spawn counter. The same def, seed and start sample
+/// give the same noise whatever else the engine has spawned or built (routing
+/// effects included), and a different seed gives different noise. The seed
+/// covers that one spawn and is then cleared, so a voice spawned without a
+/// call to this export is seeded exactly as before, and a seeded spawn does
+/// not advance the counter that unseeded voices use. A def without a noise
+/// source ignores the seed. Returns 0, or 1 when no engine exists.
+#[unsafe(no_mangle)]
+pub extern "C" fn ms_set_next_noise_seed(seed: u32) -> u32 {
+    match unsafe { ENGINE.get_mut() }.as_mut() {
+        Some(engine) => {
+            engine.set_next_noise_seed(seed);
+            0
+        }
+        None => 1,
     }
 }
 
