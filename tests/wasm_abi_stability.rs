@@ -121,6 +121,8 @@ fn test_new_exports_are_additive_not_replacements() {
         // A voice that starts at a sample inside its block.
         "ms_spawn_voice_on_routing_bus_named_at",
         "ms_voice_start_at",
+        // A host-chosen noise seed for the next voice spawned.
+        "ms_set_next_noise_seed",
     ];
     for name in new_names {
         assert!(

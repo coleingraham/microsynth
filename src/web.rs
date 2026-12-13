@@ -431,6 +431,13 @@ pub unsafe extern "C" fn ms_master_param(param_ptr: *const u8, param_len: usize,
 /// bytes that stays valid for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ms_spawn_voice_named(name_ptr: *const u8, name_len: usize) -> u64 {
+    let id = unsafe { spawn_voice_named_inner(name_ptr, name_len) };
+    clear_unused_noise_seed();
+    id
+}
+
+/// The body of [`ms_spawn_voice_named`].
+unsafe fn spawn_voice_named_inner(name_ptr: *const u8, name_len: usize) -> u64 {
     let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
     let name = match core::str::from_utf8(name_bytes) {
         Ok(s) => s,
@@ -483,6 +490,13 @@ pub unsafe extern "C" fn ms_spawn_voice_named_panned(
     name_len: usize,
     pan: f32,
 ) -> u64 {
+    let id = unsafe { spawn_voice_named_panned_inner(name_ptr, name_len, pan) };
+    clear_unused_noise_seed();
+    id
+}
+
+/// The body of [`ms_spawn_voice_named_panned`].
+unsafe fn spawn_voice_named_panned_inner(name_ptr: *const u8, name_len: usize, pan: f32) -> u64 {
     let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
     let name = match core::str::from_utf8(name_bytes) {
         Ok(s) => s,
@@ -811,6 +825,13 @@ pub unsafe extern "C" fn ms_compile_ir_with_tables(ir_ptr: *const u8, ir_len: us
 /// Returns the voice ID (> 0), or 0 on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn ms_spawn_voice() -> u64 {
+    let id = spawn_voice_inner();
+    clear_unused_noise_seed();
+    id
+}
+
+/// The body of [`ms_spawn_voice`].
+fn spawn_voice_inner() -> u64 {
     let engine = match unsafe { ENGINE.get_mut() }.as_mut() {
         Some(e) => e,
         None => return 0,
@@ -854,6 +875,13 @@ pub extern "C" fn ms_spawn_voice() -> u64 {
 /// Returns the voice ID (> 0), or 0 on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn ms_spawn_voice_panned(pan: f32) -> u64 {
+    let id = spawn_voice_panned_inner(pan);
+    clear_unused_noise_seed();
+    id
+}
+
+/// The body of [`ms_spawn_voice_panned`].
+fn spawn_voice_panned_inner(pan: f32) -> u64 {
     let engine = match unsafe { ENGINE.get_mut() }.as_mut() {
         Some(e) => e,
         None => return 0,
@@ -1324,6 +1352,21 @@ pub unsafe extern "C" fn ms_spawn_voice_on_routing_bus_named(
     bus_name_ptr: *const u8,
     bus_name_len: usize,
 ) -> u64 {
+    let id = unsafe { spawn_on_routing_bus_named(name_ptr, name_len, bus_name_ptr, bus_name_len) };
+    clear_unused_noise_seed();
+    id
+}
+
+/// The spawn behind [`ms_spawn_voice_on_routing_bus_named`].
+///
+/// # Safety
+/// As for [`ms_spawn_voice_on_routing_bus_named`].
+unsafe fn spawn_on_routing_bus_named(
+    name_ptr: *const u8,
+    name_len: usize,
+    bus_name_ptr: *const u8,
+    bus_name_len: usize,
+) -> u64 {
     let name =
         match core::str::from_utf8(unsafe { core::slice::from_raw_parts(name_ptr, name_len) }) {
             Ok(s) => s,
@@ -1363,6 +1406,37 @@ pub unsafe extern "C" fn ms_spawn_voice_on_routing_bus_named(
             voice_id.0
         }
         None => 0,
+    }
+}
+
+/// Drop a noise seed that the spawn call just made did not use.
+fn clear_unused_noise_seed() {
+    if let Some(engine) = unsafe { ENGINE.get_mut() }.as_mut() {
+        engine.clear_next_noise_seed();
+    }
+}
+
+/// Seed the noise of the NEXT voice spawned, by any spawn export
+/// (`ms_spawn_voice*`, `ms_spawn_voice_named*`,
+/// `ms_spawn_voice_on_routing_bus_named` and its `_at` form, and
+/// `ms_legato_note_on` when it spawns), with `seed` instead of the engine's
+/// spawn counter. The same def, seed and start sample give the same noise
+/// whatever else the engine has spawned or built (routing effects included),
+/// and a different seed gives different noise. The seed covers one spawn call:
+/// every spawn export clears an unused seed when it returns, whether the spawn
+/// failed, was refused, or re-glided a legato voice without instantiating. So a
+/// voice spawned without a call to this export is seeded exactly as before, and
+/// a seeded spawn does not advance the counter that unseeded voices use. A def
+/// without a noise source ignores the seed. Returns 0, or 1 when no engine
+/// exists.
+#[unsafe(no_mangle)]
+pub extern "C" fn ms_set_next_noise_seed(seed: u32) -> u32 {
+    match unsafe { ENGINE.get_mut() }.as_mut() {
+        Some(engine) => {
+            engine.set_next_noise_seed(seed);
+            0
+        }
+        None => 1,
     }
 }
 
@@ -1599,6 +1673,13 @@ pub unsafe extern "C" fn ms_legato_note_on(
     name_len: usize,
     pitch: f32,
 ) -> u64 {
+    let id = unsafe { legato_note_on_inner(name_ptr, name_len, pitch) };
+    clear_unused_noise_seed();
+    id
+}
+
+/// The body of [`ms_legato_note_on`].
+unsafe fn legato_note_on_inner(name_ptr: *const u8, name_len: usize, pitch: f32) -> u64 {
     let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
     let name = match core::str::from_utf8(name_bytes) {
         Ok(s) => s,

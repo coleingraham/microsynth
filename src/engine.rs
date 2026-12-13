@@ -87,6 +87,10 @@ pub struct Engine {
     /// deterministic seed for each spawned voice's noise UGens (so repeated
     /// kick/snare/hat hits vary but stay reproducible run-to-run).
     noise_spawn_seq: u32,
+    /// A host-chosen noise seed for the next synthdef instantiated, set by
+    /// [`set_next_noise_seed`](Self::set_next_noise_seed). `None` (the
+    /// default) leaves seeding to `noise_spawn_seq`.
+    next_noise_seed: Option<u32>,
     /// Optional voice budget and stealing policy. `None` (the default)
     /// leaves `spawn_voice`/`spawn_voice_on_bus`/`free_voice` exactly as
     /// unconditional as before; attaching one only changes behavior for
@@ -146,6 +150,7 @@ impl Engine {
             voices: Vec::new(),
             scheduler: Scheduler::new(),
             noise_spawn_seq: 0,
+            next_noise_seed: None,
             voice_alloc: None,
             steals: Vec::new(),
             prerolls: Vec::new(),
@@ -220,6 +225,24 @@ impl Engine {
         &mut self.scheduler
     }
 
+    /// Give the noise UGens of the NEXT synthdef instantiated (a voice or an
+    /// effect) a seed of the host's choosing, instead of one derived from the
+    /// spawn counter. The seed is used once and then cleared; a synthdef
+    /// instantiated without one is seeded from the counter exactly as before,
+    /// and an explicitly seeded instantiation does not advance the counter.
+    /// Within a synthdef each noise UGen still gets its own seed (the UGen's
+    /// index is folded in), so the same seed on the same def always gives the
+    /// same noise, and a different seed gives different noise.
+    pub fn set_next_noise_seed(&mut self, seed: u32) {
+        self.next_noise_seed = Some(seed);
+    }
+
+    /// Drop a seed set by [`set_next_noise_seed`](Self::set_next_noise_seed)
+    /// that no instantiation has used.
+    pub fn clear_next_noise_seed(&mut self) {
+        self.next_noise_seed = None;
+    }
+
     /// Instantiate a SynthDef into the live graph.
     ///
     /// Creates fresh UGen instances from the SynthDef's factories,
@@ -234,14 +257,20 @@ impl Engine {
         // Reseed this voice's noise UGens deterministically from the spawn order
         // (a no-op for non-noise UGens), then add all nodes to the graph,
         // collecting their live NodeIds.
-        let spawn_seq = self.noise_spawn_seq;
+        // A seed set by the host replaces the spawn counter for this one
+        // instantiation and leaves the counter where it was, so voices spawned
+        // without a seed sound as they would had the seeded ones not existed.
+        let explicit_seed = self.next_noise_seed.take();
+        let spawn_seq = explicit_seed.unwrap_or(self.noise_spawn_seq);
         let mut node_ids: Vec<NodeId> = Vec::with_capacity(ugens.len());
         for (i, mut ugen) in ugens.into_iter().enumerate() {
             ugen.reseed_noise(derive_noise_seed(spawn_seq, i));
             let id = self.graph.add_node(ugen);
             node_ids.push(id);
         }
-        self.noise_spawn_seq = self.noise_spawn_seq.wrapping_add(1);
+        if explicit_seed.is_none() {
+            self.noise_spawn_seq = self.noise_spawn_seq.wrapping_add(1);
+        }
 
         // Wire up edges using the live NodeIds
         for edge in def.edges() {
