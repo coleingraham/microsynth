@@ -157,3 +157,100 @@ fn dc_block(seed: Option<u32>) -> Vec<f32> {
     assert!(spawn("dc", seed) > 0);
     block()
 }
+
+// ---- spawn exports other than the routing-bus pair ----
+
+/// A plain (non-routing) session: `n` is noisy, `lead` is a noisy legato def.
+fn plain_session() {
+    web::ms_init_with_bus(44100.0);
+    def("n", "synthdef n amp=0.25 = whiteNoise * amp");
+    def(
+        "lead",
+        "synthdef lead freq=440.0 gate=0.0 = whiteNoise * asr gate 0.005 0.02\n\nvoice lead mono legato freq 0.01",
+    );
+}
+
+fn spawn_named(name: &str) -> u64 {
+    with_str(name, |np, nl| unsafe { web::ms_spawn_voice_named(np, nl) })
+}
+
+fn legato(pitch: f32) -> u64 {
+    with_str("lead", |np, nl| unsafe {
+        web::ms_legato_note_on(np, nl, pitch)
+    })
+}
+
+#[test]
+fn a_failed_named_spawn_does_not_leak_its_seed() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    plain_session();
+    assert!(spawn_named("n") > 0);
+    let plain = block();
+    plain_session();
+    assert_eq!(web::ms_set_next_noise_seed(42), 0);
+    assert_eq!(spawn_named("missing"), 0);
+    assert!(spawn_named("n") > 0);
+    assert_eq!(plain, block());
+}
+
+#[test]
+fn a_legato_re_glide_does_not_leak_its_seed() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run = |seed: Option<u32>| {
+        plain_session();
+        let v = legato(440.0);
+        assert!(v > 0);
+        if let Some(s) = seed {
+            assert_eq!(web::ms_set_next_noise_seed(s), 0);
+        }
+        assert_eq!(legato(660.0), v, "the tie re-glides the same voice");
+        assert!(spawn_named("n") > 0);
+        block()
+    };
+    assert_eq!(run(None), run(Some(42)));
+}
+
+#[test]
+fn routing_effects_do_not_move_a_seeded_voice() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let on_bus = |effects: bool, seed: Option<u32>| {
+        web::ms_routing_init(44100.0);
+        if effects {
+            with_str("group", |bp, bl| unsafe {
+                assert_eq!(web::ms_routing_add_bus(bp, bl, 2), 0)
+            });
+            def_effect("fx", "synthdef fx = audioIn * 1.0");
+            with_str("group", |sp, sl| {
+                with_str("fx", |fp, fl| {
+                    with_str("main", |dp, dl| unsafe {
+                        assert_eq!(web::ms_routing_add_effect(sp, sl, fp, fl, dp, dl), 0)
+                    })
+                })
+            });
+        }
+        assert_eq!(web::ms_routing_build(), 0);
+        def("n", "synthdef n amp=0.25 = whiteNoise * amp");
+        if let Some(s) = seed {
+            assert_eq!(web::ms_set_next_noise_seed(s), 0);
+        }
+        let bus = if effects { "group" } else { "main" };
+        let id = with_str("n", |dp, dl| {
+            with_str(bus, |bp, bl| unsafe {
+                web::ms_spawn_voice_on_routing_bus_named(dp, dl, bp, bl)
+            })
+        });
+        assert!(id > 0);
+        block()
+    };
+    assert_eq!(on_bus(false, Some(9)), on_bus(true, Some(9)));
+    // the counter does move with the effects, which is what the seed removes
+    assert_ne!(on_bus(false, None), on_bus(true, None));
+}
+
+fn def_effect(name: &str, src: &str) {
+    with_str(name, |np, nl| {
+        with_str(src, |sp, sl| unsafe {
+            assert_eq!(web::ms_register_effect_def(np, nl, sp, sl), 0)
+        })
+    });
+}
