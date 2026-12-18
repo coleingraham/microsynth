@@ -123,6 +123,8 @@ fn test_new_exports_are_additive_not_replacements() {
         "ms_voice_start_at",
         // A host-chosen noise seed for the next voice spawned.
         "ms_set_next_noise_seed",
+        // A route whose effect also reads a second bus (`sidechainIn`).
+        "ms_routing_add_effect_sidechain",
     ];
     for name in new_names {
         assert!(

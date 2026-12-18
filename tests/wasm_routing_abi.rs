@@ -142,3 +142,72 @@ fn routing_add_effect_rejects_unknown_bus() {
         free_str(name_ptr, name_len);
     }
 }
+
+#[test]
+fn routing_sidechain_bus_reaches_the_effect_through_raw_abi() {
+    let _guard = lock();
+    unsafe {
+        web::ms_routing_init(44100.0);
+        for bus in ["target", "key"] {
+            let (ptr, len) = alloc_str(bus);
+            assert_eq!(web::ms_routing_add_bus(ptr, len, 2), 0);
+            free_str(ptr, len);
+        }
+
+        let (name_ptr, name_len) = alloc_str("product");
+        let (src_ptr, src_len) = alloc_str("synthdef product = audioIn * sidechainIn");
+        assert_eq!(
+            web::ms_register_effect_def(name_ptr, name_len, src_ptr, src_len),
+            0
+        );
+        free_str(src_ptr, src_len);
+
+        let (t_ptr, t_len) = alloc_str("target");
+        let (main_ptr, main_len) = alloc_str("main");
+        let (k_ptr, k_len) = alloc_str("key");
+
+        // An unknown sidechain bus is refused, like an unknown source or target.
+        let (bad_ptr, bad_len) = alloc_str("nonexistent");
+        assert_eq!(
+            web::ms_routing_add_effect_sidechain(
+                t_ptr, t_len, name_ptr, name_len, main_ptr, main_len, bad_ptr, bad_len
+            ),
+            1,
+            "a sidechain from an undeclared bus must fail"
+        );
+        free_str(bad_ptr, bad_len);
+
+        assert_eq!(
+            web::ms_routing_add_effect_sidechain(
+                t_ptr, t_len, name_ptr, name_len, main_ptr, main_len, k_ptr, k_len
+            ),
+            0
+        );
+        assert_eq!(web::ms_routing_build(), 0);
+
+        for (voice, src, bus_ptr, bus_len) in [
+            ("half", "synthdef half = 0.5", t_ptr, t_len),
+            ("quarter", "synthdef quarter = 0.25", k_ptr, k_len),
+        ] {
+            let (vn_ptr, vn_len) = alloc_str(voice);
+            let (vs_ptr, vs_len) = alloc_str(src);
+            assert_eq!(web::ms_register_def(vn_ptr, vn_len, vs_ptr, vs_len), 0);
+            free_str(vs_ptr, vs_len);
+            let id = web::ms_spawn_voice_on_routing_bus_named(vn_ptr, vn_len, bus_ptr, bus_len);
+            assert!(id > 0, "voice should spawn onto the named bus");
+            free_str(vn_ptr, vn_len);
+        }
+
+        let mut left = [0f32; 128];
+        let mut right = [0f32; 128];
+        web::ms_render(left.as_mut_ptr(), right.as_mut_ptr());
+        for &s in &left {
+            assert!((s - 0.125).abs() < 1e-6, "expected 0.5 * 0.25, got {s}");
+        }
+
+        free_str(t_ptr, t_len);
+        free_str(main_ptr, main_len);
+        free_str(k_ptr, k_len);
+        free_str(name_ptr, name_len);
+    }
+}

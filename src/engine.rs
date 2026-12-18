@@ -1190,6 +1190,7 @@ impl Engine {
         for i in 0..routing.num_effects() {
             let source_bus = routing.effects()[i].source_bus;
             let target_bus = routing.effects()[i].target_bus;
+            let sidechain_bus = routing.effects()[i].sidechain_bus;
             let def_name = routing.effects()[i].def_name.clone();
 
             // Find the matching SynthDef
@@ -1206,6 +1207,14 @@ impl Engine {
                 && let Some(audio_in_node) = synth.audio_input_node("in")
             {
                 self.graph.connect(source_node, audio_in_node, 0);
+            }
+
+            // Wire the sidechain bus output → effect's `sidechainIn` node
+            if let Some(sc_bus) = sidechain_bus
+                && let Some(sc_source) = routing.bus_node(sc_bus)
+                && let Some(sc_in_node) = synth.audio_input_node("sidechain")
+            {
+                self.graph.connect(sc_source, sc_in_node, 0);
             }
 
             // Wire effect output → target bus input slot
