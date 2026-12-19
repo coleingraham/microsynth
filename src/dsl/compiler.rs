@@ -334,6 +334,10 @@ struct Compiler<'a> {
     registry: &'a UGenRegistry,
     /// Maps variable names to node indices in the builder.
     scope: BTreeMap<String, usize>,
+    /// The `sidechainIn` node, once the first reference has created it. Every
+    /// later reference reuses it: the routing system wires one source bus to
+    /// the effect's `"sidechain"` input, so the def holds exactly one node.
+    sidechain_in: Option<usize>,
 }
 
 impl<'a> Compiler<'a> {
@@ -342,6 +346,7 @@ impl<'a> Compiler<'a> {
             builder: SynthDefBuilder::new(name),
             registry,
             scope: BTreeMap::new(),
+            sidechain_in: None,
         }
     }
 
@@ -385,6 +390,18 @@ impl<'a> Compiler<'a> {
                     let idx = self.builder.add_node(|| Box::new(ugens::AudioIn));
                     self.builder.audio_input("in", idx);
                     Ok(idx)
+                } else if name == "sidechainIn" {
+                    // Like `audioIn`, but the audio input is named "sidechain": the
+                    // routing system feeds it from the bus an effect was given as its
+                    // sidechain source. One node per def, however often it is named.
+                    if let Some(idx) = self.sidechain_in {
+                        Ok(idx)
+                    } else {
+                        let idx = self.builder.add_node(|| Box::new(ugens::AudioIn));
+                        self.builder.audio_input("sidechain", idx);
+                        self.sidechain_in = Some(idx);
+                        Ok(idx)
+                    }
                 } else if let Some(entry) = self.registry.get(name) {
                     // Zero-argument UGen (e.g. whiteNoise, pinkNoise)
                     if entry.input_names.is_empty() {

@@ -565,3 +565,286 @@ fn test_multiple_voices_on_routing_bus() {
         );
     }
 }
+
+// -- Sidechain input ----------------------------------------------------------
+
+/// Compile `source` (no routing statements) into its defs.
+fn compile_defs(source: &str) -> Vec<SynthDef> {
+    let mut reg = UGenRegistry::new();
+    ugens::register_builtins(&mut reg);
+    dsl::compile(source, &reg).unwrap()
+}
+
+fn def_named<'a>(defs: &'a [SynthDef], name: &str) -> &'a SynthDef {
+    defs.iter().find(|d| d.name() == name).unwrap()
+}
+
+#[test]
+fn test_dsl_sidechain_in_is_one_named_audio_input() {
+    let defs = compile_defs(
+        r#"
+        synthdef duck =
+            let a = compressor audioIn sidechainIn (0.0 - 20.0) 4.0 0.001 0.1 0.0
+            compressor a sidechainIn (0.0 - 20.0) 4.0 0.001 0.1 0.0
+
+        synthdef sideOnly =
+            sidechainIn * 0.5
+        "#,
+    );
+    // Named twice in `duck`, still a single node.
+    let inputs: Vec<&str> = def_named(&defs, "duck")
+        .audio_inputs()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(inputs, ["in", "sidechain"]);
+    let inputs: Vec<&str> = def_named(&defs, "sideOnly")
+        .audio_inputs()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(inputs, ["sidechain"]);
+}
+
+/// Render `blocks` blocks of the routing built from `defs`, with each
+/// `(bus, voice def, value)` voice running; return the last block's left channel.
+fn render_last_block(
+    defs: &[SynthDef],
+    routing: &mut RoutingGraph,
+    voices: &[(BusId, &str)],
+    blocks: usize,
+) -> Vec<f32> {
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.build_routing(routing, defs);
+    for (bus, name) in voices {
+        engine
+            .spawn_voice_on_routing_bus(def_named(defs, name), routing, *bus)
+            .expect("should spawn voice");
+    }
+    engine.prepare();
+    let mut last = Vec::new();
+    for _ in 0..blocks {
+        last = engine
+            .render()
+            .expect("should render")
+            .channel(0)
+            .samples()
+            .to_vec();
+    }
+    last
+}
+
+#[test]
+fn test_sidechain_bus_reaches_the_effect_input() {
+    // The effect multiplies its source bus by its sidechain bus: 0.5 * 0.25.
+    let defs = compile_defs(
+        r#"
+        synthdef half = 0.5
+        synthdef quarter = 0.25
+        synthdef product = audioIn * sidechainIn
+        "#,
+    );
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    let key = routing.add_bus("key", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "product"),
+        routing.main_bus(),
+        Some(key),
+    );
+    let out = render_last_block(
+        &defs,
+        &mut routing,
+        &[(target, "half"), (key, "quarter")],
+        1,
+    );
+    for &s in &out {
+        assert!((s - 0.125).abs() < 1e-6, "expected 0.125, got {s}");
+    }
+}
+
+const DUCK_DEFS: &str = r#"
+    synthdef pad = 0.5
+    synthdef kick = 1.0
+    synthdef pass = audioIn
+    synthdef duck = compressor audioIn sidechainIn (0.0 - 20.0) 4.0 0.0001 0.1 0.0
+"#;
+
+#[test]
+fn test_sidechain_ducks_the_target_and_leaves_the_keyer_audible() {
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    let key = routing.add_bus("key", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "duck"),
+        routing.main_bus(),
+        Some(key),
+    );
+    // The keyer also goes to the output through its own route (fan-out).
+    routing.add_effect(key, def_named(&defs, "pass"), routing.main_bus());
+    let out = render_last_block(&defs, &mut routing, &[(target, "pad"), (key, "kick")], 40);
+    // Keyer at 0 dB over a -20 dB threshold at 4:1: 20 dB over, 15 dB removed.
+    let ducked = 0.5 * 10f32.powf(-15.0 / 20.0);
+    for &s in &out {
+        assert!(
+            (s - (1.0 + ducked)).abs() < 2e-3,
+            "expected keyer 1.0 plus ducked target {ducked}, got {s}"
+        );
+    }
+}
+
+#[test]
+fn test_sidechain_silent_or_missing_leaves_the_target_alone() {
+    let defs = compile_defs(DUCK_DEFS);
+    for with_bus in [true, false] {
+        let mut routing = RoutingGraph::new();
+        let target = routing.add_bus("target", 2);
+        let key = routing.add_bus("key", 2);
+        routing.add_effect_with_sidechain(
+            target,
+            def_named(&defs, "duck"),
+            routing.main_bus(),
+            with_bus.then_some(key),
+        );
+        // Nothing plays on the key bus: the detector hears silence.
+        let out = render_last_block(&defs, &mut routing, &[(target, "pad")], 40);
+        for &s in &out {
+            assert!(
+                (s - 0.5).abs() < 1e-6,
+                "bus {with_bus}: expected 0.5, got {s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_sidechain_bus_is_ignored_by_a_def_without_sidechain_in() {
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    let key = routing.add_bus("key", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "pass"),
+        routing.main_bus(),
+        Some(key),
+    );
+    let out = render_last_block(&defs, &mut routing, &[(target, "pad"), (key, "kick")], 4);
+    for &s in &out {
+        assert!((s - 0.5).abs() < 1e-6, "expected 0.5, got {s}");
+    }
+}
+
+// -- Cycles --------------------------------------------------------------------
+
+fn passthrough(name: &str) -> SynthDef {
+    compile_defs(&format!("synthdef {name} = audioIn")).remove(0)
+}
+
+fn try_build(routing: &mut RoutingGraph, defs: &[SynthDef]) -> Result<(), RoutingError> {
+    Engine::new(EngineConfig::default()).build_routing_checked(routing, defs)
+}
+
+#[test]
+fn test_checked_build_accepts_an_acyclic_sidechain_topology() {
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    let key = routing.add_bus("key", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "duck"),
+        routing.main_bus(),
+        Some(key),
+    );
+    routing.add_effect(key, def_named(&defs, "pass"), routing.main_bus());
+    assert_eq!(try_build(&mut routing, &defs), Ok(()));
+}
+
+#[test]
+fn test_checked_build_refuses_a_sidechain_that_is_main() {
+    // The effect writes to main and reads main as its sidechain.
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "duck"),
+        routing.main_bus(),
+        Some(routing.main_bus()),
+    );
+    assert_eq!(try_build(&mut routing, &defs), Err(RoutingError::Cycle));
+}
+
+#[test]
+fn test_checked_build_refuses_a_sidechain_fed_by_its_own_effect() {
+    // target -duck(sidechain = key)-> key -> main.
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    let key = routing.add_bus("key", 2);
+    routing.add_effect_with_sidechain(target, def_named(&defs, "duck"), key, Some(key));
+    routing.add_effect(key, def_named(&defs, "pass"), routing.main_bus());
+    assert_eq!(try_build(&mut routing, &defs), Err(RoutingError::Cycle));
+}
+
+#[test]
+fn test_checked_build_refuses_an_ordinary_effect_loop() {
+    // a => fx => b and b => fx => a, no sidechain involved.
+    let fx = passthrough("fx");
+    let mut routing = RoutingGraph::new();
+    let a = routing.add_bus("a", 2);
+    let b = routing.add_bus("b", 2);
+    routing.add_effect(a, &fx, b);
+    routing.add_effect(b, &fx, a);
+    routing.add_effect(a, &fx, routing.main_bus());
+    assert_eq!(try_build(&mut routing, &[fx]), Err(RoutingError::Cycle));
+}
+
+#[test]
+fn test_unchecked_build_of_a_cycle_still_renders_silence() {
+    // The pre-existing behaviour of `build_routing`, which the checked build leaves alone.
+    let defs = compile_defs(DUCK_DEFS);
+    let mut routing = RoutingGraph::new();
+    let target = routing.add_bus("target", 2);
+    routing.add_effect_with_sidechain(
+        target,
+        def_named(&defs, "duck"),
+        routing.main_bus(),
+        Some(routing.main_bus()),
+    );
+    let out = render_last_block(&defs, &mut routing, &[(target, "pad")], 1);
+    assert!(
+        out.iter().all(|&s| s == 0.0),
+        "a cyclic topology renders silence"
+    );
+}
+
+#[test]
+fn test_a_loop_that_never_reaches_main_is_refused_but_built_unchecked() {
+    // a => fx => b and b => fx => a, with an unrelated t => fx => main. The unchecked build
+    // renders main normally (the behaviour before the check); the checked build refuses it.
+    let defs = compile_defs(DUCK_DEFS);
+    let build = || {
+        let mut routing = RoutingGraph::new();
+        let t = routing.add_bus("t", 2);
+        let a = routing.add_bus("a", 2);
+        let b = routing.add_bus("b", 2);
+        let pass = def_named(&defs, "pass");
+        routing.add_effect(t, pass, routing.main_bus());
+        routing.add_effect(a, pass, b);
+        routing.add_effect(b, pass, a);
+        (routing, t)
+    };
+    let (mut routing, _) = build();
+    assert_eq!(try_build(&mut routing, &defs), Err(RoutingError::Cycle));
+    let (mut routing, t) = build();
+    let out = render_last_block(&defs, &mut routing, &[(t, "pad")], 1);
+    assert!(
+        out.iter().all(|&s| (s - 0.5).abs() < 1e-6),
+        "main renders the unrelated bus"
+    );
+}

@@ -1124,7 +1124,7 @@ pub extern "C" fn ms_bus_max_inputs() -> u32 {
 //
 // Call sequence: `ms_routing_init` once, then any number of
 // `ms_routing_add_bus` / `ms_register_effect_def` / `ms_routing_add_effect`
-// calls, then exactly one `ms_routing_build` (which also calls
+// (or `ms_routing_add_effect_sidechain`) calls, then exactly one `ms_routing_build` (which also calls
 // `engine.prepare()`), then `ms_spawn_voice_on_routing_bus_named` per voice
 // and `ms_render`/`ms_free_voice`/etc. as usual. The bus named `"main"`
 // always exists (the graph's sink) without an explicit `ms_routing_add_bus`
@@ -1281,6 +1281,74 @@ pub unsafe extern "C" fn ms_routing_add_effect(
         Err(_) => return 1,
     };
 
+    add_routed_effect(source_bus, effect_name, target_bus, None)
+}
+
+/// Add a route whose effect also reads a second bus: `source_bus`'s output
+/// through the named effect def to `target_bus`, and `sidechain_bus`'s output
+/// into the def's `sidechainIn` node (for a `compressor`, its `sidechain`
+/// port: one bus's signal drives another bus's compressor). The sidechain bus
+/// is read as the sum of its own inputs, before any effect that reads it, and
+/// keeps its other routes. It must not receive audio from this effect, directly
+/// or through other effects: `ms_routing_build` then returns 2 (a cycle).
+/// Same name rules and return values as [`ms_routing_add_effect`]; an unknown
+/// `sidechain_bus` returns 1. A def without `sidechainIn` ignores the
+/// sidechain bus.
+///
+/// Detection is per channel, as in the `compressor` unit (channels are not
+/// linked): a sidechain bus whose signal sits off-centre ducks the target's
+/// channels unequally, and a one-channel target keyed by a two-channel bus
+/// comes out as two channels with unequal ducking.
+///
+/// # Safety
+/// Each `*_ptr`/`*_len` pair must describe an initialized, valid buffer for
+/// the call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // Four (pointer, length) name pairs, each meaningful and independent.
+pub unsafe extern "C" fn ms_routing_add_effect_sidechain(
+    source_bus_ptr: *const u8,
+    source_bus_len: usize,
+    effect_name_ptr: *const u8,
+    effect_name_len: usize,
+    target_bus_ptr: *const u8,
+    target_bus_len: usize,
+    sidechain_bus_ptr: *const u8,
+    sidechain_bus_len: usize,
+) -> u32 {
+    let source_bus = match core::str::from_utf8(unsafe {
+        core::slice::from_raw_parts(source_bus_ptr, source_bus_len)
+    }) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let effect_name = match core::str::from_utf8(unsafe {
+        core::slice::from_raw_parts(effect_name_ptr, effect_name_len)
+    }) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let target_bus = match core::str::from_utf8(unsafe {
+        core::slice::from_raw_parts(target_bus_ptr, target_bus_len)
+    }) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let sidechain_bus = match core::str::from_utf8(unsafe {
+        core::slice::from_raw_parts(sidechain_bus_ptr, sidechain_bus_len)
+    }) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    add_routed_effect(source_bus, effect_name, target_bus, Some(sidechain_bus))
+}
+
+/// Shared body of `ms_routing_add_effect` and `ms_routing_add_effect_sidechain`.
+fn add_routed_effect(
+    source_bus: &str,
+    effect_name: &str,
+    target_bus: &str,
+    sidechain_bus: Option<&str>,
+) -> u32 {
     let routing = match unsafe { ROUTING.get_mut() }.as_mut() {
         Some(r) => r,
         None => return 1,
@@ -1293,6 +1361,13 @@ pub unsafe extern "C" fn ms_routing_add_effect(
         Some(id) => id,
         None => return 1,
     };
+    let sidechain_id = match sidechain_bus {
+        Some(name) => match routing.bus_by_name(name) {
+            Some(id) => Some(id),
+            None => return 1,
+        },
+        None => None,
+    };
     let effect_defs = match unsafe { EFFECT_DEF_REGISTRY.get_mut() }.as_ref() {
         Some(r) => r,
         None => return 1,
@@ -1301,7 +1376,7 @@ pub unsafe extern "C" fn ms_routing_add_effect(
         Some(d) => d,
         None => return 1,
     };
-    routing.add_effect(source_id, def, target_id);
+    routing.add_effect_with_sidechain(source_id, def, target_id, sidechain_id);
     0
 }
 
@@ -1314,7 +1389,12 @@ pub unsafe extern "C" fn ms_routing_add_effect(
 /// effect-def registry (see `EFFECT_DEF_REGISTRY`'s doc comment) — a second
 /// `ms_routing_build` call without intervening `ms_register_effect_def`
 /// calls builds with zero effects. Returns 0 on success, 1 if no routing
-/// session is active.
+/// session is active, 2 if the buses and effects form a cycle (an effect
+/// whose output reaches one of its own inputs, a sidechain bus included).
+/// Any cycle is refused, wherever it sits; one upstream of the main bus would
+/// also leave the main bus out of the evaluation order and silence every
+/// render. After a 2 the engine is built and prepared but must not be used
+/// for audio.
 #[unsafe(no_mangle)]
 pub extern "C" fn ms_routing_build() -> u32 {
     let engine = match unsafe { ENGINE.get_mut() }.as_mut() {
@@ -1333,9 +1413,10 @@ pub extern "C" fn ms_routing_build() -> u32 {
         *EFFECT_DEF_REGISTRY.get_mut() = Some(BTreeMap::new());
     }
 
-    engine.build_routing(routing, &effect_defs);
-    engine.prepare();
-    0
+    match engine.build_routing_checked(routing, &effect_defs) {
+        Ok(()) => 0,
+        Err(crate::routing::RoutingError::Cycle) => 2,
+    }
 }
 
 /// Spawn a voice (registered via `ms_register_def`) onto a named routing

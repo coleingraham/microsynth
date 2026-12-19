@@ -41,7 +41,7 @@ pub use graph::AudioGraph;
 pub use musical_sequence::schedule_musical_glides;
 pub use musical_time::{MusicalGlideSegment, MusicalPosition, SampleTimeGlide, TimeConfig};
 pub use node::{InputSpec, NodeId, OutputSpec, UGen, UGenCategory, UGenSpec};
-pub use routing::{BusId, EffectId, RoutingGraph};
+pub use routing::{BusId, EffectId, RoutingError, RoutingGraph};
 pub use sample::{Sample, SampleBank, SampleId};
 pub use scheduler::{EventAction, Scheduler, VoiceId};
 pub use spectral::{Complex, StftProcessor, WindowType};

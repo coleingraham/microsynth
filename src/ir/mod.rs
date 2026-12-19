@@ -283,6 +283,11 @@ const BINOPS: [(&str, BinOp); 4] = [
 const NEG_KIND: &str = "Neg";
 /// The audio-input pass-through core kind.
 const AUDIO_IN_KIND: &str = "audioIn";
+/// The DSL name of the sidechain input: an `audioIn` node whose audio input is
+/// named [`SIDECHAIN_INPUT_NAME`] instead of `"in"`.
+const SIDECHAIN_IN_NAME: &str = "sidechainIn";
+/// The audio-input name a `sidechainIn` node is registered under.
+const SIDECHAIN_INPUT_NAME: &str = "sidechain";
 
 /// The engine [`BinOpKind`] for a kind name, if it is one of the core binops.
 fn binop_kind(name: &str) -> Option<BinOpKind> {
@@ -850,6 +855,9 @@ struct IrBuilder<'a> {
     params: Vec<IrParam>,
     audio_inputs: Vec<(String, usize)>,
     scope: BTreeMap<String, usize>,
+    /// The `sidechainIn` node once created; later references reuse it (as
+    /// `dsl::compiler::Compiler` does).
+    sidechain_in: Option<usize>,
 }
 
 impl<'a> IrBuilder<'a> {
@@ -861,6 +869,7 @@ impl<'a> IrBuilder<'a> {
             params: Vec::new(),
             audio_inputs: Vec::new(),
             scope: BTreeMap::new(),
+            sidechain_in: None,
         }
     }
 
@@ -905,6 +914,17 @@ impl<'a> IrBuilder<'a> {
                     let idx = self.push_ugen(AUDIO_IN_KIND);
                     self.audio_inputs.push(("in".to_string(), idx));
                     idx
+                } else if name == SIDECHAIN_IN_NAME {
+                    match self.sidechain_in {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = self.push_ugen(AUDIO_IN_KIND);
+                            self.audio_inputs
+                                .push((SIDECHAIN_INPUT_NAME.to_string(), idx));
+                            self.sidechain_in = Some(idx);
+                            idx
+                        }
+                    }
                 } else {
                     // Zero-argument UGen (e.g. whiteNoise). The declaration
                     // already compiled successfully, so this is registered;

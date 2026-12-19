@@ -282,8 +282,8 @@
 //! ### Sidechain Compression with Routing
 //!
 //! To use sidechain compression in a routing graph, define the compressor
-//! effect as a SynthDef with `audioIn` for the main signal, and route the
-//! sidechain signal separately:
+//! effect as a SynthDef with `audioIn` for the main signal and `sidechainIn`
+//! for the detector signal:
 //!
 //! ```text
 //! -- Self-compressing effect
@@ -291,9 +291,26 @@
 //!   let sig = audioIn
 //!   compressor sig sig threshold ratio 0.01 0.1 makeup
 //!
+//! -- Ducking effect: the detector hears another bus
+//! synthdef duck threshold=-20.0 ratio=4.0 =
+//!   compressor audioIn sidechainIn threshold ratio 0.005 0.15 0.0
+//!
 //! bus drums 2
 //! route drums => busComp => main
 //! ```
+//!
+//! `sidechainIn` is an audio input like `audioIn`, named `"sidechain"`; a def
+//! holds one such node however often the name appears. A routing session
+//! connects it to the bus given as the effect's sidechain
+//! ([`RoutingGraph::add_effect_with_sidechain`](crate::RoutingGraph::add_effect_with_sidechain),
+//! or the wasm export `ms_routing_add_effect_sidechain`); with no sidechain bus
+//! it receives silence, so the compressor above leaves its input alone. The
+//! `route` statement of this language has no sidechain clause. A sidechain bus
+//! that receives audio from the effect it keys (directly or through other
+//! effects) is a cycle, which `Engine::build_routing_checked` refuses. The
+//! compressor detects per channel without linking: a sidechain signal panned
+//! off-centre ducks the target's channels unequally, and a one-channel target
+//! keyed by a two-channel bus comes out as two channels with unequal ducking.
 //!
 //! ## FM Synthesis
 //!

@@ -397,3 +397,32 @@ fn validate_rejects_input_port_out_of_range() {
     };
     assert!(ir.validate(&reg).is_err());
 }
+
+#[test]
+fn sidechain_in_decompiles_to_one_named_audio_input_and_matches_the_direct_compile() {
+    let reg = registry();
+    let src = "synthdef fx = compressor audioIn sidechainIn (0.0 - 20.0) 4.0 0.001 0.1 0.0 + sidechainIn * 0.0";
+    let decl = parse_one(src);
+    let direct = compile_synthdef(&decl, &reg).unwrap();
+
+    let ir = from_decl(&decl, &reg);
+    ir.validate(&reg).unwrap();
+    let names: Vec<&str> = ir.audio_inputs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["in", "sidechain"], "one node per input name");
+
+    let reloaded = IrSynthDef::from_bytes(&ir.to_bytes()).unwrap();
+    assert_eq!(ir, reloaded);
+    let via_ir = reloaded.compile(&reg).unwrap();
+    let direct_inputs: Vec<&str> = direct
+        .audio_inputs()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let ir_inputs: Vec<&str> = via_ir
+        .audio_inputs()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(direct_inputs, ir_inputs);
+    assert_render_identical(&render(&direct), &render(&via_ir), src);
+}

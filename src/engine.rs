@@ -3,7 +3,7 @@ use crate::context::ProcessContext;
 use crate::curve::{GlideShape, GlideSpace};
 use crate::graph::AudioGraph;
 use crate::node::NodeId;
-use crate::routing::{BusId, EffectId, RoutingGraph};
+use crate::routing::{BusId, EffectId, RoutingError, RoutingGraph};
 use crate::scheduler::{EventAction, Scheduler, VoiceId};
 use crate::synthdef::{DonePlan, Synth, SynthDef, SynthParam};
 use crate::ugens;
@@ -1190,6 +1190,7 @@ impl Engine {
         for i in 0..routing.num_effects() {
             let source_bus = routing.effects()[i].source_bus;
             let target_bus = routing.effects()[i].target_bus;
+            let sidechain_bus = routing.effects()[i].sidechain_bus;
             let def_name = routing.effects()[i].def_name.clone();
 
             // Find the matching SynthDef
@@ -1208,6 +1209,14 @@ impl Engine {
                 self.graph.connect(source_node, audio_in_node, 0);
             }
 
+            // Wire the sidechain bus output → effect's `sidechainIn` node
+            if let Some(sc_bus) = sidechain_bus
+                && let Some(sc_source) = routing.bus_node(sc_bus)
+                && let Some(sc_in_node) = synth.audio_input_node("sidechain")
+            {
+                self.graph.connect(sc_source, sc_in_node, 0);
+            }
+
             // Wire effect output → target bus input slot
             if let Some(target_node) = routing.bus_node(target_bus) {
                 // Find a free input slot on the target bus
@@ -1224,6 +1233,26 @@ impl Engine {
 
             // Store the synth handle
             routing.effects_mut()[i].synth = Some(synth);
+        }
+    }
+
+    /// [`build_routing`](Self::build_routing), then `prepare`, then refuse a topology with a cycle.
+    ///
+    /// Any cycle (an effect whose output reaches one of its own inputs, a sidechain bus included)
+    /// is refused with [`RoutingError::Cycle`], wherever it sits. One upstream of the main bus
+    /// would also leave the main bus out of the evaluation order and silence every render.
+    /// The engine is built and prepared either way.
+    pub fn build_routing_checked(
+        &mut self,
+        routing: &mut RoutingGraph,
+        effect_defs: &[SynthDef],
+    ) -> Result<(), RoutingError> {
+        self.build_routing(routing, effect_defs);
+        self.prepare();
+        if self.graph.unordered_node_count() > 0 {
+            Err(RoutingError::Cycle)
+        } else {
+            Ok(())
         }
     }
 
