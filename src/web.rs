@@ -1390,10 +1390,11 @@ fn add_routed_effect(
 /// `ms_routing_build` call without intervening `ms_register_effect_def`
 /// calls builds with zero effects. Returns 0 on success, 1 if no routing
 /// session is active, 2 if the buses and effects form a cycle (an effect
-/// whose output reaches one of its own inputs, a sidechain bus included):
-/// the main bus would be left out of the evaluation order and every render
-/// would be silent. After a 2 the engine is built and prepared but must not
-/// be used for audio.
+/// whose output reaches one of its own inputs, a sidechain bus included).
+/// Any cycle is refused, wherever it sits; one upstream of the main bus would
+/// also leave the main bus out of the evaluation order and silence every
+/// render. After a 2 the engine is built and prepared but must not be used
+/// for audio.
 #[unsafe(no_mangle)]
 pub extern "C" fn ms_routing_build() -> u32 {
     let engine = match unsafe { ENGINE.get_mut() }.as_mut() {

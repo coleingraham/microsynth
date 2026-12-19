@@ -1238,9 +1238,10 @@ impl Engine {
 
     /// [`build_routing`](Self::build_routing), then `prepare`, then refuse a topology with a cycle.
     ///
-    /// A cycle (an effect whose output reaches one of its own inputs, a sidechain bus included)
-    /// leaves the main bus out of the evaluation order and every render silent; this returns
-    /// [`RoutingError::Cycle`] instead. The engine is built and prepared either way.
+    /// Any cycle (an effect whose output reaches one of its own inputs, a sidechain bus included)
+    /// is refused with [`RoutingError::Cycle`], wherever it sits. One upstream of the main bus
+    /// would also leave the main bus out of the evaluation order and silence every render.
+    /// The engine is built and prepared either way.
     pub fn build_routing_checked(
         &mut self,
         routing: &mut RoutingGraph,

@@ -29,7 +29,8 @@ use alloc::vec::Vec;
 pub enum RoutingError {
     /// The buses and effects form a cycle (an effect whose output reaches one of its own inputs,
     /// directly or through other effects; a sidechain bus counts as an input). Nodes on a cycle,
-    /// and everything downstream of one (the main bus included), are not evaluated.
+    /// and everything downstream of one are not evaluated; a cycle upstream of the main bus
+    /// silences it. Any cycle is refused, including one that never reaches the main bus.
     Cycle,
 }
 
@@ -146,8 +147,8 @@ impl RoutingGraph {
     /// effect (directly or through other effects). Such a loop makes
     /// [`Engine::build_routing_checked`](crate::Engine::build_routing_checked) return
     /// [`RoutingError::Cycle`]; the unchecked [`Engine::build_routing`](crate::Engine::build_routing)
-    /// builds it anyway and nodes on the cycle, with everything downstream (the main bus
-    /// included), are not evaluated, so the render is silent.
+    /// builds it anyway: nodes on the cycle, with everything downstream of them, are not
+    /// evaluated (silent if that includes the main bus).
     ///
     /// Detection is per channel: a sidechain bus panned off-centre, or a stereo sidechain bus
     /// feeding a mono target, ducks the channels unequally (see the `compressor` unit).

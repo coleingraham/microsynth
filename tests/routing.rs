@@ -822,3 +822,29 @@ fn test_unchecked_build_of_a_cycle_still_renders_silence() {
         "a cyclic topology renders silence"
     );
 }
+
+#[test]
+fn test_a_loop_that_never_reaches_main_is_refused_but_built_unchecked() {
+    // a => fx => b and b => fx => a, with an unrelated t => fx => main. The unchecked build
+    // renders main normally (the behaviour before the check); the checked build refuses it.
+    let defs = compile_defs(DUCK_DEFS);
+    let build = || {
+        let mut routing = RoutingGraph::new();
+        let t = routing.add_bus("t", 2);
+        let a = routing.add_bus("a", 2);
+        let b = routing.add_bus("b", 2);
+        let pass = def_named(&defs, "pass");
+        routing.add_effect(t, pass, routing.main_bus());
+        routing.add_effect(a, pass, b);
+        routing.add_effect(b, pass, a);
+        (routing, t)
+    };
+    let (mut routing, _) = build();
+    assert_eq!(try_build(&mut routing, &defs), Err(RoutingError::Cycle));
+    let (mut routing, t) = build();
+    let out = render_last_block(&defs, &mut routing, &[(t, "pad")], 1);
+    assert!(
+        out.iter().all(|&s| (s - 0.5).abs() < 1e-6),
+        "main renders the unrelated bus"
+    );
+}
