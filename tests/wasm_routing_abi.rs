@@ -211,3 +211,32 @@ fn routing_sidechain_bus_reaches_the_effect_through_raw_abi() {
         free_str(name_ptr, name_len);
     }
 }
+
+#[test]
+fn routing_build_refuses_a_cycle_through_a_sidechain_bus() {
+    let _guard = lock();
+    unsafe {
+        web::ms_routing_init(44100.0);
+        let (bus_ptr, bus_len) = alloc_str("target");
+        assert_eq!(web::ms_routing_add_bus(bus_ptr, bus_len, 2), 0);
+        let (name_ptr, name_len) = alloc_str("duck");
+        let (src_ptr, src_len) = alloc_str("synthdef duck = audioIn * sidechainIn");
+        assert_eq!(
+            web::ms_register_effect_def(name_ptr, name_len, src_ptr, src_len),
+            0
+        );
+        free_str(src_ptr, src_len);
+        let (main_ptr, main_len) = alloc_str("main");
+        // The effect writes to main and takes main as its sidechain.
+        assert_eq!(
+            web::ms_routing_add_effect_sidechain(
+                bus_ptr, bus_len, name_ptr, name_len, main_ptr, main_len, main_ptr, main_len
+            ),
+            0
+        );
+        assert_eq!(web::ms_routing_build(), 2, "a cycle is refused at build");
+        free_str(bus_ptr, bus_len);
+        free_str(name_ptr, name_len);
+        free_str(main_ptr, main_len);
+    }
+}

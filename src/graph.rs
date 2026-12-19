@@ -296,6 +296,13 @@ impl AudioGraph {
         }
     }
 
+    /// How many live nodes `prepare` left out of the evaluation order. Non-zero exactly when the
+    /// graph has a cycle: nodes on a cycle, and everything downstream of one (the sink included),
+    /// never get a place in the order and are not evaluated. Meaningful after `prepare` only.
+    pub fn unordered_node_count(&self) -> usize {
+        self.nodes.iter().filter(|n| n.is_some()).count() - self.topo_order.len()
+    }
+
     /// Render one block of audio by evaluating nodes in topological order.
     ///
     /// Returns a reference to the sink node's output buffer, or `None` if

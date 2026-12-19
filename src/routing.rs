@@ -24,6 +24,15 @@ use crate::synthdef::{Synth, SynthDef};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Why a routing topology could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingError {
+    /// The buses and effects form a cycle (an effect whose output reaches one of its own inputs,
+    /// directly or through other effects; a sidechain bus counts as an input). Nodes on a cycle,
+    /// and everything downstream of one (the main bus included), are not evaluated.
+    Cycle,
+}
+
 /// Identifier for a bus in the routing graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusId(pub(crate) usize);
@@ -134,8 +143,14 @@ impl RoutingGraph {
     /// another bus's effect. The sidechain bus is read as the sum of its own
     /// inputs, before any effect that reads it; it stays wherever else it is
     /// routed. The sidechain bus must not itself receive audio from this
-    /// effect (directly or through other effects). The graph does not reject
-    /// such a loop, but nodes on a cycle are left out of its evaluation order.
+    /// effect (directly or through other effects). Such a loop makes
+    /// [`Engine::build_routing_checked`](crate::Engine::build_routing_checked) return
+    /// [`RoutingError::Cycle`]; the unchecked [`Engine::build_routing`](crate::Engine::build_routing)
+    /// builds it anyway and nodes on the cycle, with everything downstream (the main bus
+    /// included), are not evaluated, so the render is silent.
+    ///
+    /// Detection is per channel: a sidechain bus panned off-centre, or a stereo sidechain bus
+    /// feeding a mono target, ducks the channels unequally (see the `compressor` unit).
     pub fn add_effect_with_sidechain(
         &mut self,
         source_bus: BusId,

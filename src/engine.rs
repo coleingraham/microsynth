@@ -3,7 +3,7 @@ use crate::context::ProcessContext;
 use crate::curve::{GlideShape, GlideSpace};
 use crate::graph::AudioGraph;
 use crate::node::NodeId;
-use crate::routing::{BusId, EffectId, RoutingGraph};
+use crate::routing::{BusId, EffectId, RoutingError, RoutingGraph};
 use crate::scheduler::{EventAction, Scheduler, VoiceId};
 use crate::synthdef::{DonePlan, Synth, SynthDef, SynthParam};
 use crate::ugens;
@@ -1233,6 +1233,25 @@ impl Engine {
 
             // Store the synth handle
             routing.effects_mut()[i].synth = Some(synth);
+        }
+    }
+
+    /// [`build_routing`](Self::build_routing), then `prepare`, then refuse a topology with a cycle.
+    ///
+    /// A cycle (an effect whose output reaches one of its own inputs, a sidechain bus included)
+    /// leaves the main bus out of the evaluation order and every render silent; this returns
+    /// [`RoutingError::Cycle`] instead. The engine is built and prepared either way.
+    pub fn build_routing_checked(
+        &mut self,
+        routing: &mut RoutingGraph,
+        effect_defs: &[SynthDef],
+    ) -> Result<(), RoutingError> {
+        self.build_routing(routing, effect_defs);
+        self.prepare();
+        if self.graph.unordered_node_count() > 0 {
+            Err(RoutingError::Cycle)
+        } else {
+            Ok(())
         }
     }
 

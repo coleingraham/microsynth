@@ -305,7 +305,12 @@
 //! ([`RoutingGraph::add_effect_with_sidechain`](crate::RoutingGraph::add_effect_with_sidechain),
 //! or the wasm export `ms_routing_add_effect_sidechain`); with no sidechain bus
 //! it receives silence, so the compressor above leaves its input alone. The
-//! `route` statement of this language has no sidechain clause.
+//! `route` statement of this language has no sidechain clause. A sidechain bus
+//! that receives audio from the effect it keys (directly or through other
+//! effects) is a cycle, which `Engine::build_routing_checked` refuses. The
+//! compressor detects per channel without linking: a sidechain signal panned
+//! off-centre ducks the target's channels unequally, and a one-channel target
+//! keyed by a two-channel bus comes out as two channels with unequal ducking.
 //!
 //! ## FM Synthesis
 //!

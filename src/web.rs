@@ -1290,9 +1290,15 @@ pub unsafe extern "C" fn ms_routing_add_effect(
 /// port: one bus's signal drives another bus's compressor). The sidechain bus
 /// is read as the sum of its own inputs, before any effect that reads it, and
 /// keeps its other routes. It must not receive audio from this effect, directly
-/// or through other effects. Same name rules and return values as
-/// [`ms_routing_add_effect`]; an unknown `sidechain_bus` returns 1. A def
-/// without `sidechainIn` ignores the sidechain bus.
+/// or through other effects: `ms_routing_build` then returns 2 (a cycle).
+/// Same name rules and return values as [`ms_routing_add_effect`]; an unknown
+/// `sidechain_bus` returns 1. A def without `sidechainIn` ignores the
+/// sidechain bus.
+///
+/// Detection is per channel, as in the `compressor` unit (channels are not
+/// linked): a sidechain bus whose signal sits off-centre ducks the target's
+/// channels unequally, and a one-channel target keyed by a two-channel bus
+/// comes out as two channels with unequal ducking.
 ///
 /// # Safety
 /// Each `*_ptr`/`*_len` pair must describe an initialized, valid buffer for
@@ -1383,7 +1389,11 @@ fn add_routed_effect(
 /// effect-def registry (see `EFFECT_DEF_REGISTRY`'s doc comment) — a second
 /// `ms_routing_build` call without intervening `ms_register_effect_def`
 /// calls builds with zero effects. Returns 0 on success, 1 if no routing
-/// session is active.
+/// session is active, 2 if the buses and effects form a cycle (an effect
+/// whose output reaches one of its own inputs, a sidechain bus included):
+/// the main bus would be left out of the evaluation order and every render
+/// would be silent. After a 2 the engine is built and prepared but must not
+/// be used for audio.
 #[unsafe(no_mangle)]
 pub extern "C" fn ms_routing_build() -> u32 {
     let engine = match unsafe { ENGINE.get_mut() }.as_mut() {
@@ -1402,9 +1412,10 @@ pub extern "C" fn ms_routing_build() -> u32 {
         *EFFECT_DEF_REGISTRY.get_mut() = Some(BTreeMap::new());
     }
 
-    engine.build_routing(routing, &effect_defs);
-    engine.prepare();
-    0
+    match engine.build_routing_checked(routing, &effect_defs) {
+        Ok(()) => 0,
+        Err(crate::routing::RoutingError::Cycle) => 2,
+    }
 }
 
 /// Spawn a voice (registered via `ms_register_def`) onto a named routing

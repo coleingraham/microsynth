@@ -1030,8 +1030,11 @@ impl UGen for GVerb {
 ///
 /// Inputs:
 /// - `in`: signal to compress
-/// - `sidechain`: signal used for level detection (use `audioIn` for external sidechain,
-///   or connect the same signal as `in` for self-sidechaining)
+/// - `sidechain`: signal used for level detection (`sidechainIn` for a signal routed from
+///   another bus, see `RoutingGraph::add_effect_with_sidechain`, or connect the same signal as
+///   `in` for self-sidechaining). Detection is per channel (channels are not linked): an
+///   off-centre sidechain signal ducks the channels unequally, and a one-channel `in` keyed by
+///   a two-channel `sidechain` comes out as two channels with unequal gain reduction.
 /// - `threshold`: level in decibels above which compression begins (e.g. -10.0)
 /// - `ratio`: compression ratio (e.g. 4.0 means 4:1 — for every 4 dB above threshold,
 ///   output increases by 1 dB)
