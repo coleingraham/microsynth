@@ -1856,8 +1856,7 @@ mod coefficient_cache_and_limiter_fast_path_tests {
 
     type CoeffFn = fn(f32, f32, f32, f32) -> BiquadCoeffs;
 
-    /// The per-sample loop every biquad UGen ran before the coefficient
-    /// cache: coefficients recomputed from the clamped inputs every sample.
+    /// Reference biquad: coefficients recomputed for every sample.
     struct RefBiquad {
         state: [BiquadState; 2],
         coeffs: CoeffFn,
@@ -2055,7 +2054,7 @@ mod coefficient_cache_and_limiter_fast_path_tests {
         }
     }
 
-    /// The pre-cache ParametricEq3 loop.
+    /// Reference ParametricEq3: coefficients recomputed for every sample.
     fn ref_eq3(
         bands: &mut [[BiquadState; 3]; 2],
         inputs: &[Option<&AudioBuffer>],
@@ -2457,5 +2456,98 @@ mod coefficient_cache_and_limiter_fast_path_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod window_edge_and_reinit_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn run_lim(lim: &mut Limiter, sig: &[f32], release: f32, block: usize, sr: f32) -> Vec<u32> {
+        let ctx = ProcessContext::new(sr, block);
+        let mut out_bits = Vec::new();
+        let mut start = 0;
+        while start < sig.len() {
+            let n = block.min(sig.len() - start);
+            let mut b = AudioBuffer::new(1, n);
+            b.channel_mut(0).samples_mut()[..n].copy_from_slice(&sig[start..start + n]);
+            let mut r = AudioBuffer::new(1, n);
+            r.channel_mut(0).samples_mut()[..n].fill(release);
+            let mut out = AudioBuffer::new(1, n);
+            lim.process(&ctx, &[Some(&b), None, Some(&r)], &mut out);
+            out_bits.extend(out.channel(0).samples()[..n].iter().map(|x| x.to_bits()));
+            start += n;
+        }
+        out_bits
+    }
+
+    /// Reference: same limiter with the fast path disabled by an infinite bound.
+    fn reference(sig: &[f32], release: f32, block: usize) -> Vec<u32> {
+        let mut lim = Limiter::new();
+        lim.init(&ProcessContext::new(44100.0, block));
+        lim.peak_gain_bound = f32::INFINITY; // block_quiet always false
+        run_lim(&mut lim, sig, release, block, 44100.0)
+    }
+
+    /// A single huge spike that, at some block's first sample, sits exactly at the
+    /// oldest delay the centered estimator reads (lookahead + SINC_HALF_TAPS).
+    #[test]
+    fn a_spike_on_the_oldest_tap_read_matches_the_full_search() {
+        let lookahead = ((LIMITER_LOOKAHEAD_SECS * 44100.0) as usize).max(SINC_HALF_TAPS + 2);
+        for block in [1usize, 64, 37] {
+            let n0 = block * ((2000 / block) + 1);
+            let s = n0 - (lookahead + SINC_HALF_TAPS);
+            let mut sig = alloc::vec![0.001f32; 4000];
+            sig[s] = 1e8;
+            let mut lim = Limiter::new();
+            lim.init(&ProcessContext::new(44100.0, block));
+            let got = run_lim(&mut lim, &sig, 0.0001, block, 44100.0);
+            let want = reference(&sig, 0.0001, block);
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(first.is_none(), "block {block}: first diff at {first:?}");
+        }
+    }
+
+    /// Initialising again at a different sample rate must not reuse memos or cached coefficients.
+    #[test]
+    fn limiter_reinitialised_at_a_new_sample_rate_matches_a_fresh_one() {
+        let sig: Vec<f32> = (0..3000).map(|n| 1.5 * ((n as f32) * 0.37).sin()).collect();
+        let mut lim = Limiter::new();
+        lim.init(&ProcessContext::new(44100.0, 64));
+        let _ = run_lim(&mut lim, &sig, 0.05, 64, 44100.0);
+        lim.init(&ProcessContext::new(48000.0, 64));
+        lim.reset();
+        let got = run_lim(&mut lim, &sig, 0.05, 64, 48000.0);
+        let mut fresh = Limiter::new();
+        fresh.init(&ProcessContext::new(48000.0, 64));
+        let want = run_lim(&mut fresh, &sig, 0.05, 64, 48000.0);
+        assert!(got == want);
+    }
+
+    #[test]
+    fn biquad_reinitialised_at_a_new_sample_rate_matches_a_fresh_one() {
+        let sig: Vec<f32> = (0..2000).map(|n| ((n as f32) * 0.37).sin()).collect();
+        let go = |f: &mut BiquadLPF, sr: f32| {
+            let ctx = ProcessContext::new(sr, 64);
+            let mut bits = Vec::new();
+            for c in sig.chunks(64) {
+                let mut b = AudioBuffer::new(1, c.len());
+                b.channel_mut(0).samples_mut().copy_from_slice(c);
+                let mut out = AudioBuffer::new(1, c.len());
+                f.process(&ctx, &[Some(&b)], &mut out);
+                bits.extend(out.channel(0).samples().iter().map(|x| x.to_bits()));
+            }
+            bits
+        };
+        let mut f = BiquadLPF::new();
+        f.init(&ProcessContext::new(44100.0, 64));
+        let _ = go(&mut f, 44100.0);
+        f.init(&ProcessContext::new(96000.0, 64));
+        f.reset();
+        let got = go(&mut f, 96000.0);
+        let mut g = BiquadLPF::new();
+        g.init(&ProcessContext::new(96000.0, 64));
+        assert!(got == go(&mut g, 96000.0));
     }
 }
