@@ -1,8 +1,9 @@
 //! Filter UGens: OnePole, BiquadLPF, BiquadHPF, BiquadBPF, CombFilter, GVerb.
 //!
 //! Biquad filters use the standard transposed direct form II implementation.
-//! Coefficients are recalculated per-sample to support audio-rate modulation
-//! of cutoff frequency and Q.
+//! Coefficients follow their parameter inputs per sample to support audio-rate
+//! modulation of cutoff frequency, Q and gain; they are recomputed only when a
+//! parameter's bits change (see [`BiquadCoeffCache`]).
 
 use crate::buffer::{AudioBuffer, channel_wrapped, read_input, require_input};
 use crate::context::ProcessContext;
@@ -119,6 +120,55 @@ impl BiquadState {
         self.z1 = b1 * x - a1 * y + self.z2;
         self.z2 = b2 * x - a2 * y;
         y
+    }
+}
+
+/// Biquad coefficients `(b0, b1, b2, a1, a2)`, as returned by the
+/// `biquad_*_coeffs` functions below.
+type BiquadCoeffs = (f32, f32, f32, f32, f32);
+
+/// Memo of the last coefficient computation of one biquad stage.
+///
+/// The coefficient functions are pure functions of their `f32` arguments
+/// (IEEE arithmetic plus `sin`/`cos`/`powf`/`sqrt`, no state), so equal
+/// argument bits give equal result bits. The cache keys on the exact bit
+/// patterns of the already-clamped `freq`, `q` and `gain` arguments and
+/// returns the stored result only on a bitwise match, so its output is the
+/// same as recomputing every sample: `0.0` and `-0.0` are different keys,
+/// a NaN argument matches only the identical NaN bits, and nothing is
+/// rounded or smoothed. The sample rate is not part of the key; the cache
+/// is invalidated whenever the owning UGen's sample rate is set.
+#[derive(Clone, Copy)]
+struct BiquadCoeffCache {
+    key: [u32; 3],
+    valid: bool,
+    coeffs: BiquadCoeffs,
+}
+
+impl BiquadCoeffCache {
+    const EMPTY: BiquadCoeffCache = BiquadCoeffCache {
+        key: [0; 3],
+        valid: false,
+        coeffs: (0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+
+    /// The coefficients for `(freq, q, gain)`, computed by `compute` only
+    /// when those argument bits differ from the previous call's.
+    #[inline]
+    fn get(
+        &mut self,
+        freq: f32,
+        q: f32,
+        gain: f32,
+        compute: impl FnOnce() -> BiquadCoeffs,
+    ) -> BiquadCoeffs {
+        let key = [freq.to_bits(), q.to_bits(), gain.to_bits()];
+        if !self.valid || self.key != key {
+            self.coeffs = compute();
+            self.key = key;
+            self.valid = true;
+        }
+        self.coeffs
     }
 }
 
@@ -294,7 +344,8 @@ pub(crate) fn biquad_high_shelf_coeffs(
 /// Every biquad filter shares the same struct, `Default`/`new`, port specs,
 /// lifecycle, and per-sample processing loop; they differ only in their
 /// coefficient function (`coeffs`) and default Q (`q_default`). Coefficients
-/// are recomputed per sample to support audio-rate modulation of cutoff and Q.
+/// follow `freq` and `q` per sample (audio-rate modulation), through a
+/// [`BiquadCoeffCache`] that recomputes them only when an input's bits change.
 macro_rules! biquad_ugen {
     (
         $(#[$meta:meta])*
@@ -303,6 +354,7 @@ macro_rules! biquad_ugen {
         $(#[$meta])*
         pub struct $ty {
             state: [BiquadState; 2],
+            coeff_cache: BiquadCoeffCache,
             sample_rate: f32,
         }
 
@@ -316,6 +368,7 @@ macro_rules! biquad_ugen {
             pub fn new() -> Self {
                 $ty {
                     state: [BiquadState::new(); 2],
+                    coeff_cache: BiquadCoeffCache::EMPTY,
                     sample_rate: 44100.0,
                 }
             }
@@ -332,6 +385,7 @@ macro_rules! biquad_ugen {
 
             fn init(&mut self, context: &ProcessContext) {
                 self.sample_rate = context.sample_rate;
+                self.coeff_cache = BiquadCoeffCache::EMPTY;
             }
 
             fn reset(&mut self) {
@@ -362,7 +416,8 @@ macro_rules! biquad_ugen {
                         let q = read_input(q_buf, ch, i, $q_default)
                             .max(0.01);
 
-                        let (b0, b1, b2, a1, a2) = $coeffs(freq, q, sr);
+                        let (b0, b1, b2, a1, a2) =
+                            self.coeff_cache.get(freq, q, 0.0, || $coeffs(freq, q, sr));
                         out[i] = state.tick(in_ch[i], b0, b1, b2, a1, a2);
                     }
 
@@ -434,6 +489,7 @@ macro_rules! biquad_gain_ugen {
         $(#[$meta])*
         pub struct $ty {
             state: [BiquadState; 2],
+            coeff_cache: BiquadCoeffCache,
             sample_rate: f32,
         }
 
@@ -447,6 +503,7 @@ macro_rules! biquad_gain_ugen {
             pub fn new() -> Self {
                 $ty {
                     state: [BiquadState::new(); 2],
+                    coeff_cache: BiquadCoeffCache::EMPTY,
                     sample_rate: 44100.0,
                 }
             }
@@ -463,6 +520,7 @@ macro_rules! biquad_gain_ugen {
 
             fn init(&mut self, context: &ProcessContext) {
                 self.sample_rate = context.sample_rate;
+                self.coeff_cache = BiquadCoeffCache::EMPTY;
             }
 
             fn reset(&mut self) {
@@ -494,7 +552,9 @@ macro_rules! biquad_gain_ugen {
                         let q = read_input(q_buf, ch, i, $q_default).max(0.01);
                         let gain_db = read_input(gain_buf, ch, i, $gain_default);
 
-                        let (b0, b1, b2, a1, a2) = $coeffs(freq, q, gain_db, sr);
+                        let (b0, b1, b2, a1, a2) = self
+                            .coeff_cache
+                            .get(freq, q, gain_db, || $coeffs(freq, q, gain_db, sr));
                         out[i] = state.tick(in_ch[i], b0, b1, b2, a1, a2);
                     }
 
@@ -550,6 +610,9 @@ biquad_gain_ugen! {
 pub struct ParametricEq3 {
     /// Per channel: low shelf, peaking, high shelf.
     bands: [[BiquadState; 3]; 2],
+    /// Low shelf, peaking, high shelf coefficient memos, shared by the
+    /// channels (the coefficients do not depend on the channel's state).
+    coeff_caches: [BiquadCoeffCache; 3],
     sample_rate: f32,
 }
 
@@ -563,6 +626,7 @@ impl ParametricEq3 {
     pub fn new() -> Self {
         ParametricEq3 {
             bands: [[BiquadState::new(); 3]; 2],
+            coeff_caches: [BiquadCoeffCache::EMPTY; 3],
             sample_rate: 44100.0,
         }
     }
@@ -582,6 +646,7 @@ impl UGen for ParametricEq3 {
 
     fn init(&mut self, context: &ProcessContext) {
         self.sample_rate = context.sample_rate;
+        self.coeff_caches = [BiquadCoeffCache::EMPTY; 3];
     }
 
     fn reset(&mut self) {
@@ -606,6 +671,7 @@ impl UGen for ParametricEq3 {
         let high_q_buf = inputs.get(9).copied().flatten();
         let sr = self.sample_rate;
         let nyquist = sr * 0.5;
+        let [low_cache, mid_cache, high_cache] = &mut self.coeff_caches;
 
         // One state per channel: see OnePole's process().
         for ch in 0..output.num_channels() {
@@ -624,14 +690,19 @@ impl UGen for ParametricEq3 {
                 let high_gain = read_input(high_gain_buf, ch, i, 0.0);
                 let high_q = read_input(high_q_buf, ch, i, 0.707).max(0.01);
 
-                let (b0, b1, b2, a1, a2) = biquad_low_shelf_coeffs(low_freq, low_q, low_gain, sr);
+                let (b0, b1, b2, a1, a2) = low_cache.get(low_freq, low_q, low_gain, || {
+                    biquad_low_shelf_coeffs(low_freq, low_q, low_gain, sr)
+                });
                 let x1 = low.tick(in_ch[i], b0, b1, b2, a1, a2);
 
-                let (b0, b1, b2, a1, a2) = biquad_peaking_coeffs(mid_freq, mid_q, mid_gain, sr);
+                let (b0, b1, b2, a1, a2) = mid_cache.get(mid_freq, mid_q, mid_gain, || {
+                    biquad_peaking_coeffs(mid_freq, mid_q, mid_gain, sr)
+                });
                 let x2 = mid.tick(x1, b0, b1, b2, a1, a2);
 
-                let (b0, b1, b2, a1, a2) =
-                    biquad_high_shelf_coeffs(high_freq, high_q, high_gain, sr);
+                let (b0, b1, b2, a1, a2) = high_cache.get(high_freq, high_q, high_gain, || {
+                    biquad_high_shelf_coeffs(high_freq, high_q, high_gain, sr)
+                });
                 out[i] = high.tick(x2, b0, b1, b2, a1, a2);
             }
 
@@ -1278,6 +1349,18 @@ pub struct Limiter {
     /// computed once here -- in `init`, off the audio thread's steady-state
     /// path -- rather than recomputing trig functions per sample per tap.
     sinc_kernel: alloc::vec::Vec<f32>,
+    /// Upper bound on `|true-peak estimate| / max|sample|` over every window
+    /// the two estimators read; see [`kernel_peak_gain_bound`].
+    peak_gain_bound: f32,
+    /// Memo of `release_coeff` keyed on the bits of `release_time`.
+    release_memo: (u32, f32),
+    /// Memo of `precise_db_to_lin(applied_gain_db)` keyed on its input bits.
+    gain_lin_memo: (u32, f32),
+    /// Memo of the fast-path threshold keyed on the bits of `ceiling_db`.
+    quiet_memo: (u32, f32),
+    /// Samples processed on the fast path (test instrumentation).
+    #[cfg(test)]
+    fast_path_samples: usize,
 }
 
 impl Default for Limiter {
@@ -1295,8 +1378,72 @@ impl Limiter {
             attack_coeff: 0.0,
             sample_rate: 44100.0,
             sinc_kernel: alloc::vec::Vec::new(),
+            peak_gain_bound: f32::INFINITY,
+            release_memo: MEMO_EMPTY,
+            gain_lin_memo: MEMO_EMPTY,
+            quiet_memo: MEMO_EMPTY,
+            #[cfg(test)]
+            fast_path_samples: 0,
         }
     }
+}
+
+/// Empty `(key bits, value)` memo for [`Limiter`]'s scalar memos. The NaN
+/// value marks it empty: [`memo_f32`] never reuses a NaN value, whatever the
+/// key.
+const MEMO_EMPTY: (u32, f32) = (0x7f80_0001, f32::NAN);
+
+/// `f(x)` through a one-entry memo keyed on the exact bits of `x`. `f` must be
+/// a pure function of `x`; equal bits then give the same result as calling
+/// `f` directly. A NaN stored value is never reused.
+#[inline]
+fn memo_f32(memo: &mut (u32, f32), x: f32, f: impl FnOnce(f32) -> f32) -> f32 {
+    let bits = x.to_bits();
+    if memo.0 != bits || memo.1.is_nan() {
+        *memo = (bits, f(x));
+    }
+    memo.1
+}
+
+/// Headroom, in dB, between the fast-path threshold and the limiter's
+/// internal ceiling. It only has to exceed the rounding error of
+/// `precise_lin_to_db`/`precise_db_to_lin` (well under 1e-3 dB at any
+/// level the fast path can accept), so the skipped peak searches provably
+/// would have produced a peak strictly below the ceiling.
+const LIMITER_FAST_PATH_MARGIN_DB: f32 = 0.1;
+
+/// Smallest value [`precise_lin_to_db`] distinguishes (its input floor).
+const PRECISE_LIN_FLOOR: f32 = 1e-9;
+
+/// An upper bound `B` such that, for every window of samples with
+/// `max|x| = M`, both [`causal_true_peak`] and [`centered_true_peak`] as
+/// computed in `f32` return at most `M * B` (or less than
+/// [`PRECISE_LIN_FLOOR`] when `M * B` is below it).
+///
+/// Each estimate is the maximum of one raw sample (`<= M`) and absolute
+/// values of `sinc_interp` dot products of 64 window samples with one kernel
+/// row. Exactly, `|sum x_k c_k| <= M * sum |c_k|`; the `f32` dot product's
+/// rounding error is at most `gamma_64 * sum |x_k c_k|` (`gamma_64 =
+/// 64u / (1 - 64u)`, about 3.8e-6 with `u = 2^-24`), plus underflow terms
+/// below 1e-40 in absolute value. The row sums are taken in `f64`, the
+/// largest is floored at 1 (the raw sample), and a 1e-4 relative slack covers
+/// `gamma_64`, the rounding of this bound to `f32` and of the caller's
+/// `M * B` product.
+fn kernel_peak_gain_bound(kernel: &[f32]) -> f32 {
+    let taps = 2 * SINC_HALF_TAPS;
+    let mut worst = 1.0f64;
+    for row in kernel.chunks(taps) {
+        let sum: f64 = row.iter().map(|c| (*c as f64).abs()).sum();
+        worst = worst.max(sum);
+    }
+    (worst * (1.0 + 1e-4)) as f32
+}
+
+/// Largest window peak `max(M * peak_gain_bound, PRECISE_LIN_FLOOR)` for
+/// which the fast path is exact at internal ceiling `ceiling_db`.
+#[inline]
+fn quiet_threshold(ceiling_db: f32) -> f32 {
+    precise_db_to_lin(ceiling_db - LIMITER_FAST_PATH_MARGIN_DB)
 }
 
 /// Builds the flattened `[phase][tap]` windowed-sinc kernel table described
@@ -1494,6 +1641,12 @@ impl UGen for Limiter {
         if self.sinc_kernel.is_empty() {
             self.sinc_kernel = build_sinc_kernel();
         }
+        self.peak_gain_bound = kernel_peak_gain_bound(&self.sinc_kernel);
+        // `release_memo` depends on the sample rate; the others are pure in
+        // their key and are cleared alongside it.
+        self.release_memo = MEMO_EMPTY;
+        self.gain_lin_memo = MEMO_EMPTY;
+        self.quiet_memo = MEMO_EMPTY;
     }
 
     fn reset(&mut self) {
@@ -1517,6 +1670,10 @@ impl UGen for Limiter {
         }
         let lookahead = self.lookahead_samples;
         let kernel = self.sinc_kernel.as_slice();
+        let sample_rate = self.sample_rate;
+        // Every delay a peak estimate reads at one sample is in
+        // `0..=lookahead + SINC_HALF_TAPS` (see `centered_true_peak`).
+        let window = lookahead + SINC_HALF_TAPS + 1;
 
         for ch in 0..output.num_channels() {
             let delay_idx = ch.min(1);
@@ -1526,18 +1683,54 @@ impl UGen for Limiter {
             let gain_idx = ch.min(1);
             let mut gain_db = self.gain_db[gain_idx];
 
+            // Fast-path bound for this block: the largest magnitude any peak
+            // estimate in the block can read, i.e. over the samples already
+            // in the line that stay inside the window plus this block's
+            // input. A non-finite sample disables the fast path.
+            let mut block_max = 0.0f32;
+            let mut block_finite = true;
+            for d in 0..window.min(delay.len()) {
+                let x = delay.read(d);
+                block_finite &= x.is_finite();
+                block_max = block_max.max(x.abs());
+            }
+            for &x in &in_ch[..out.len()] {
+                block_finite &= x.is_finite();
+                block_max = block_max.max(x.abs());
+            }
+            let block_bound = (block_max * self.peak_gain_bound).max(PRECISE_LIN_FLOOR);
+            let block_quiet = block_finite && block_bound < f32::INFINITY;
+
             for i in 0..out.len() {
                 let ceiling_db = read_input(ceiling_buf, ch, i, -1.0) - LIMITER_SAFETY_MARGIN_DB;
                 let release_time = read_input(release_buf, ch, i, 0.05).max(0.0001);
-                let release_coeff = (-1.0 / (release_time * self.sample_rate)).exp();
+                let release_coeff = memo_f32(&mut self.release_memo, release_time, |t| {
+                    (-1.0 / (t * sample_rate)).exp()
+                });
 
                 delay.write(in_ch[i]);
+
+                // Fast path: when the window's samples are small enough that
+                // both true-peak estimates provably lie below the ceiling
+                // (`kernel_peak_gain_bound`), `ceiling_db - peak_db` is
+                // strictly positive for both, so both targets are exactly
+                // `0.0` and the oversampled searches can be skipped.
+                let quiet = block_quiet
+                    && block_bound <= memo_f32(&mut self.quiet_memo, ceiling_db, quiet_threshold);
+                #[cfg(test)]
+                {
+                    self.fast_path_samples += quiet as usize;
+                }
 
                 // Anticipatory component: starts the envelope moving as soon
                 // as a loud sample is *written*, `lookahead` samples before
                 // it will be read back out.
-                let causal_peak_db = precise_lin_to_db(causal_true_peak(delay, kernel));
-                let causal_target_db = (ceiling_db - causal_peak_db).min(0.0);
+                let causal_target_db = if quiet {
+                    0.0
+                } else {
+                    let causal_peak_db = precise_lin_to_db(causal_true_peak(delay, kernel));
+                    (ceiling_db - causal_peak_db).min(0.0)
+                };
                 let coeff = if causal_target_db < gain_db {
                     self.attack_coeff // needs MORE reduction: fast, fixed
                 } else {
@@ -1552,12 +1745,18 @@ impl UGen for Limiter {
                 // *more* reduction wins; the exact one is the hard guarantee,
                 // the smoothed one is what keeps it from sounding like a
                 // sample-and-hold gate.
-                let exact_peak_db = precise_lin_to_db(centered_true_peak(delay, lookahead, kernel));
-                let exact_target_db = (ceiling_db - exact_peak_db).min(0.0);
+                let exact_target_db = if quiet {
+                    0.0
+                } else {
+                    let exact_peak_db =
+                        precise_lin_to_db(centered_true_peak(delay, lookahead, kernel));
+                    (ceiling_db - exact_peak_db).min(0.0)
+                };
                 let applied_gain_db = gain_db.min(exact_target_db);
 
                 let delayed = delay.read(lookahead);
-                out[i] = delayed * precise_db_to_lin(applied_gain_db);
+                out[i] =
+                    delayed * memo_f32(&mut self.gain_lin_memo, applied_gain_db, precise_db_to_lin);
 
                 delay.advance();
             }
@@ -1566,5 +1765,789 @@ impl UGen for Limiter {
                 self.gain_db[gain_idx] = gain_db;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod coefficient_cache_and_limiter_fast_path_tests {
+    //! Bitwise equivalence of the cached biquad coefficients and the limiter
+    //! fast path against straight per-sample reference implementations.
+
+    use super::*;
+    use alloc::vec::Vec;
+
+    const SR: f32 = 44100.0;
+
+    /// Deterministic pseudo-random values in `[-1, 1)`.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    /// One signal per channel, `len` samples each.
+    type Signal = Vec<Vec<f32>>;
+
+    fn signal(channels: usize, len: usize, mut f: impl FnMut(usize, usize) -> f32) -> Signal {
+        let mut s = alloc::vec![alloc::vec![0.0; len]; channels];
+        for n in 0..len {
+            for (ch, c) in s.iter_mut().enumerate() {
+                c[n] = f(ch, n);
+            }
+        }
+        s
+    }
+
+    fn noise(channels: usize, len: usize, amp: f32, seed: u64) -> Signal {
+        let mut rng = Lcg(seed);
+        let mut s = signal(channels, len, |_, _| 0.0);
+        for n in 0..len {
+            for c in s.iter_mut() {
+                c[n] = amp * rng.next();
+            }
+        }
+        s
+    }
+
+    fn block_of(sig: &Signal, start: usize, len: usize) -> AudioBuffer {
+        let mut b = AudioBuffer::new(sig.len(), len);
+        for (ch, c) in sig.iter().enumerate() {
+            b.channel_mut(ch).samples_mut()[..len].copy_from_slice(&c[start..start + len]);
+        }
+        b
+    }
+
+    /// Run `process` over `inputs` (port order; `None` = unconnected) in
+    /// blocks of `block` samples (the last block may be shorter), returning
+    /// every output sample's bits per channel.
+    fn run(
+        mut process: impl FnMut(&ProcessContext, &[Option<&AudioBuffer>], &mut AudioBuffer),
+        inputs: &[Option<&Signal>],
+        out_channels: usize,
+        block: usize,
+    ) -> Vec<Vec<u32>> {
+        let len = inputs[0].unwrap()[0].len();
+        let ctx = ProcessContext::new(SR, block);
+        let mut out_bits = alloc::vec![Vec::new(); out_channels];
+        let mut start = 0;
+        while start < len {
+            let n = block.min(len - start);
+            let bufs: Vec<Option<AudioBuffer>> = inputs
+                .iter()
+                .map(|s| s.map(|s| block_of(s, start, n)))
+                .collect();
+            let refs: Vec<Option<&AudioBuffer>> = bufs.iter().map(|b| b.as_ref()).collect();
+            let mut out = AudioBuffer::new(out_channels, n);
+            process(&ctx, &refs, &mut out);
+            for (ch, bits) in out_bits.iter_mut().enumerate() {
+                bits.extend(out.channel(ch).samples()[..n].iter().map(|x| x.to_bits()));
+            }
+            start += n;
+        }
+        out_bits
+    }
+
+    // ----- biquads -----
+
+    type CoeffFn = fn(f32, f32, f32, f32) -> BiquadCoeffs;
+
+    /// Reference biquad: coefficients recomputed for every sample.
+    struct RefBiquad {
+        state: [BiquadState; 2],
+        coeffs: CoeffFn,
+        q_default: f32,
+        gain_default: f32,
+    }
+
+    impl RefBiquad {
+        fn process(&mut self, inputs: &[Option<&AudioBuffer>], output: &mut AudioBuffer) {
+            let in_buf = inputs[0].unwrap();
+            let freq_buf = inputs.get(1).copied().flatten();
+            let q_buf = inputs.get(2).copied().flatten();
+            let gain_buf = inputs.get(3).copied().flatten();
+            let nyquist = SR * 0.5;
+            for ch in 0..output.num_channels() {
+                let mut state = self.state[ch.min(1)];
+                let in_ch = channel_wrapped(in_buf, ch);
+                let out = output.channel_mut(ch).samples_mut();
+                for i in 0..out.len() {
+                    let freq = read_input(freq_buf, ch, i, 1000.0).clamp(20.0, nyquist - 1.0);
+                    let q = read_input(q_buf, ch, i, self.q_default).max(0.01);
+                    let gain_db = read_input(gain_buf, ch, i, self.gain_default);
+                    let (b0, b1, b2, a1, a2) = (self.coeffs)(freq, q, gain_db, SR);
+                    out[i] = state.tick(in_ch[i], b0, b1, b2, a1, a2);
+                }
+                if let Some(slot) = self.state.get_mut(ch) {
+                    *slot = state;
+                }
+            }
+        }
+    }
+
+    fn lpf(f: f32, q: f32, _g: f32, sr: f32) -> BiquadCoeffs {
+        biquad_lpf_coeffs(f, q, sr)
+    }
+    fn hpf(f: f32, q: f32, _g: f32, sr: f32) -> BiquadCoeffs {
+        biquad_hpf_coeffs(f, q, sr)
+    }
+    fn bpf(f: f32, q: f32, _g: f32, sr: f32) -> BiquadCoeffs {
+        biquad_bpf_coeffs(f, q, sr)
+    }
+    fn notch(f: f32, q: f32, _g: f32, sr: f32) -> BiquadCoeffs {
+        biquad_notch_coeffs(f, q, sr)
+    }
+    fn allpass(f: f32, q: f32, _g: f32, sr: f32) -> BiquadCoeffs {
+        biquad_allpass_coeffs(f, q, sr)
+    }
+
+    /// (name, UGen factory, reference coefficients, q default, gain
+    /// default, has a gain input).
+    type Kind = (&'static str, fn() -> Box<dyn UGen>, CoeffFn, f32, f32, bool);
+
+    /// Every biquad kind.
+    fn kinds() -> Vec<Kind> {
+        alloc::vec![
+            (
+                "lpf",
+                || Box::new(BiquadLPF::new()),
+                lpf as CoeffFn,
+                0.707,
+                0.0,
+                false
+            ),
+            ("hpf", || Box::new(BiquadHPF::new()), hpf, 0.707, 0.0, false),
+            ("bpf", || Box::new(BiquadBPF::new()), bpf, 1.0, 0.0, false),
+            (
+                "notch",
+                || Box::new(BiquadNotch::new()),
+                notch,
+                1.0,
+                0.0,
+                false
+            ),
+            (
+                "allpass",
+                || Box::new(AllpassFilter::new()),
+                allpass,
+                0.707,
+                0.0,
+                false
+            ),
+            (
+                "peaking",
+                || Box::new(BiquadPeaking::new()),
+                biquad_peaking_coeffs,
+                1.0,
+                0.0,
+                true
+            ),
+            (
+                "lowshelf",
+                || Box::new(BiquadLowShelf::new()),
+                biquad_low_shelf_coeffs,
+                0.707,
+                0.0,
+                true
+            ),
+            (
+                "highshelf",
+                || Box::new(BiquadHighShelf::new()),
+                biquad_high_shelf_coeffs,
+                0.707,
+                0.0,
+                true
+            ),
+        ]
+    }
+
+    /// Parameter scenarios: (name, freq, q, gain), each `None` = unconnected.
+    fn param_scenarios(ch: usize, len: usize) -> Vec<(&'static str, [Option<Signal>; 3])> {
+        let konst = |v: f32| Some(signal(ch, len, |_, _| v));
+        let stepped = |vals: &'static [f32], every: usize| {
+            Some(signal(ch, len, move |c, n| {
+                vals[(n / every + c) % vals.len()]
+            }))
+        };
+        alloc::vec![
+            ("unconnected", [None, None, None]),
+            ("static", [konst(2500.0), konst(3.0), konst(-4.5)]),
+            (
+                "stepped",
+                [
+                    stepped(&[200.0, 1200.0, 8000.0, 1200.0], 97),
+                    stepped(&[0.5, 0.707, 4.0], 131),
+                    stepped(&[-12.0, 0.0, 6.0, 6.0], 53),
+                ],
+            ),
+            (
+                "audio-rate",
+                [
+                    Some(signal(ch, len, |c, n| {
+                        1000.0 + 900.0 * (n as f32 * 0.013 + c as f32).sin()
+                    })),
+                    Some(signal(ch, len, |_, n| 0.8 + 0.5 * (n as f32 * 0.007).cos())),
+                    Some(signal(ch, len, |_, n| 9.0 * (n as f32 * 0.002).sin())),
+                ],
+            ),
+            (
+                // Held values interleaved with single-sample changes, signed
+                // zeros, denormals, out-of-range and non-finite values.
+                "edge",
+                [
+                    stepped(
+                        &[1000.0, 1000.0, 5.0, 1e9, f32::NAN, 1000.0, -0.0, 30000.0],
+                        7
+                    ),
+                    stepped(&[0.707, -1.0, 0.0, -0.0, 1e-40, f32::NAN, 0.707, 0.707], 5),
+                    stepped(&[0.0, -0.0, 1e-42, -1e-42, 0.0, f32::NAN, 3.0, 3.0], 3),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn cached_biquads_match_per_sample_coefficients_bitwise() {
+        let len = 3000;
+        for channels in [1usize, 2, 3] {
+            let input = noise(channels, len, 0.8, 7 + channels as u64);
+            for (kind, make, coeffs, q_default, gain_default, has_gain) in kinds() {
+                for (scenario, params) in param_scenarios(channels, len) {
+                    for block in [64usize, 128, 37] {
+                        let mut inputs: Vec<Option<&Signal>> = alloc::vec![Some(&input)];
+                        inputs.push(params[0].as_ref());
+                        inputs.push(params[1].as_ref());
+                        if has_gain {
+                            inputs.push(params[2].as_ref());
+                        }
+                        let mut ugen = make();
+                        ugen.init(&ProcessContext::new(SR, block));
+                        let got = run(
+                            |ctx, ins, out| ugen.process(ctx, ins, out),
+                            &inputs,
+                            channels,
+                            block,
+                        );
+                        let mut reference = RefBiquad {
+                            state: [BiquadState::new(); 2],
+                            coeffs,
+                            q_default,
+                            gain_default,
+                        };
+                        let want = run(
+                            |_, ins, out| reference.process(ins, out),
+                            &inputs,
+                            channels,
+                            block,
+                        );
+                        assert!(
+                            got == want,
+                            "{kind} / {scenario} / {channels} ch / block {block}: output differs"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reference ParametricEq3: coefficients recomputed for every sample.
+    fn ref_eq3(
+        bands: &mut [[BiquadState; 3]; 2],
+        inputs: &[Option<&AudioBuffer>],
+        output: &mut AudioBuffer,
+    ) {
+        let in_buf = inputs[0].unwrap();
+        let p = |k: usize| inputs.get(k).copied().flatten();
+        let nyquist = SR * 0.5;
+        for ch in 0..output.num_channels() {
+            let [mut low, mut mid, mut high] = bands[ch.min(1)];
+            let in_ch = channel_wrapped(in_buf, ch);
+            let out = output.channel_mut(ch).samples_mut();
+            for i in 0..out.len() {
+                let low_freq = read_input(p(1), ch, i, 200.0).clamp(20.0, nyquist - 1.0);
+                let low_gain = read_input(p(2), ch, i, 0.0);
+                let low_q = read_input(p(3), ch, i, 0.707).max(0.01);
+                let mid_freq = read_input(p(4), ch, i, 1000.0).clamp(20.0, nyquist - 1.0);
+                let mid_gain = read_input(p(5), ch, i, 0.0);
+                let mid_q = read_input(p(6), ch, i, 1.0).max(0.01);
+                let high_freq = read_input(p(7), ch, i, 5000.0).clamp(20.0, nyquist - 1.0);
+                let high_gain = read_input(p(8), ch, i, 0.0);
+                let high_q = read_input(p(9), ch, i, 0.707).max(0.01);
+                let (b0, b1, b2, a1, a2) = biquad_low_shelf_coeffs(low_freq, low_q, low_gain, SR);
+                let x1 = low.tick(in_ch[i], b0, b1, b2, a1, a2);
+                let (b0, b1, b2, a1, a2) = biquad_peaking_coeffs(mid_freq, mid_q, mid_gain, SR);
+                let x2 = mid.tick(x1, b0, b1, b2, a1, a2);
+                let (b0, b1, b2, a1, a2) =
+                    biquad_high_shelf_coeffs(high_freq, high_q, high_gain, SR);
+                out[i] = high.tick(x2, b0, b1, b2, a1, a2);
+            }
+            if let Some(slot) = bands.get_mut(ch) {
+                *slot = [low, mid, high];
+            }
+        }
+    }
+
+    #[test]
+    fn cached_parametric_eq3_matches_per_sample_coefficients_bitwise() {
+        let len = 3000;
+        for channels in [1usize, 2, 3] {
+            let input = noise(channels, len, 0.8, 11);
+            for (scenario, params) in param_scenarios(channels, len) {
+                // Each band gets the scenario's (freq, gain, q), offset per
+                // band through a channel-independent scale on freq.
+                let scaled = |s: &Option<Signal>, k: f32| {
+                    s.as_ref().map(|s| {
+                        s.iter()
+                            .map(|c| c.iter().map(|x| x * k).collect())
+                            .collect()
+                    })
+                };
+                let band_inputs: Vec<Option<Signal>> = alloc::vec![
+                    scaled(&params[0], 0.25),
+                    params[2].clone(),
+                    params[1].clone(),
+                    params[0].clone(),
+                    scaled(&params[2], -1.0),
+                    params[1].clone(),
+                    scaled(&params[0], 4.0),
+                    params[2].clone(),
+                    scaled(&params[1], 2.0),
+                ];
+                for block in [64usize, 128, 37] {
+                    let mut inputs: Vec<Option<&Signal>> = alloc::vec![Some(&input)];
+                    inputs.extend(band_inputs.iter().map(|s| s.as_ref()));
+                    let mut eq = ParametricEq3::new();
+                    eq.init(&ProcessContext::new(SR, block));
+                    let got = run(
+                        |ctx, ins, out| eq.process(ctx, ins, out),
+                        &inputs,
+                        channels,
+                        block,
+                    );
+                    let mut bands = [[BiquadState::new(); 3]; 2];
+                    let want = run(
+                        |_, ins, out| ref_eq3(&mut bands, ins, out),
+                        &inputs,
+                        channels,
+                        block,
+                    );
+                    assert!(
+                        got == want,
+                        "eq3 / {scenario} / {channels} ch / block {block}: output differs"
+                    );
+                }
+            }
+        }
+    }
+
+    // ----- limiter -----
+
+    /// The limiter's per-sample loop without the fast path or memos: both
+    /// oversampled peak searches and every `exp`/`powf` run every sample.
+    struct RefLimiter {
+        delays: [DelayLine; 2],
+        lookahead: usize,
+        gain_db: [f32; 2],
+        attack_coeff: f32,
+        kernel: Vec<f32>,
+    }
+
+    impl RefLimiter {
+        fn new() -> Self {
+            let lookahead = ((LIMITER_LOOKAHEAD_SECS * SR) as usize).max(SINC_HALF_TAPS + 2);
+            let mut delays = [DelayLine::new(), DelayLine::new()];
+            for d in &mut delays {
+                d.resize(lookahead + SINC_HALF_TAPS + 2);
+            }
+            RefLimiter {
+                delays,
+                lookahead,
+                gain_db: [0.0; 2],
+                attack_coeff: (-1.0 / (LIMITER_LOOKAHEAD_SECS / 4.0 * SR)).exp(),
+                kernel: build_sinc_kernel(),
+            }
+        }
+
+        fn process(&mut self, inputs: &[Option<&AudioBuffer>], output: &mut AudioBuffer) {
+            let in_buf = inputs[0].unwrap();
+            let ceiling_buf = inputs.get(1).copied().flatten();
+            let release_buf = inputs.get(2).copied().flatten();
+            let lookahead = self.lookahead;
+            let kernel = self.kernel.as_slice();
+            for ch in 0..output.num_channels() {
+                let delay = &mut self.delays[ch.min(1)];
+                let in_ch = channel_wrapped(in_buf, ch);
+                let out = output.channel_mut(ch).samples_mut();
+                let mut gain_db = self.gain_db[ch.min(1)];
+                for i in 0..out.len() {
+                    let ceiling_db =
+                        read_input(ceiling_buf, ch, i, -1.0) - LIMITER_SAFETY_MARGIN_DB;
+                    let release_time = read_input(release_buf, ch, i, 0.05).max(0.0001);
+                    let release_coeff = (-1.0 / (release_time * SR)).exp();
+                    delay.write(in_ch[i]);
+                    let causal_peak_db = precise_lin_to_db(causal_true_peak(delay, kernel));
+                    let causal_target_db = (ceiling_db - causal_peak_db).min(0.0);
+                    let coeff = if causal_target_db < gain_db {
+                        self.attack_coeff
+                    } else {
+                        release_coeff
+                    };
+                    gain_db = coeff * gain_db + (1.0 - coeff) * causal_target_db;
+                    let exact_peak_db =
+                        precise_lin_to_db(centered_true_peak(delay, lookahead, kernel));
+                    let exact_target_db = (ceiling_db - exact_peak_db).min(0.0);
+                    let applied_gain_db = gain_db.min(exact_target_db);
+                    let delayed = delay.read(lookahead);
+                    out[i] = delayed * precise_db_to_lin(applied_gain_db);
+                    delay.advance();
+                }
+                if ch <= 1 {
+                    self.gain_db[ch.min(1)] = gain_db;
+                }
+            }
+        }
+    }
+
+    /// Ceiling (dB, as on the `ceiling` port) at which the fast path accepts
+    /// a window peak of exactly `amp`.
+    fn fast_path_edge_ceiling(bound: f32, amp: f32) -> f32 {
+        20.0 * (amp * bound).log10() + LIMITER_FAST_PATH_MARGIN_DB + LIMITER_SAFETY_MARGIN_DB
+    }
+
+    /// Runs the limiter and the reference over one input, returning
+    /// (outputs equal, fraction of samples on the fast path).
+    fn compare_limiter(
+        input: &Signal,
+        ceiling: Option<&Signal>,
+        release: Option<&Signal>,
+        block: usize,
+    ) -> (bool, f64) {
+        let channels = input.len();
+        let inputs = [Some(input), ceiling, release];
+        let mut lim = Limiter::new();
+        lim.init(&ProcessContext::new(SR, block));
+        let mut fast = 0usize;
+        let got = run(
+            |ctx, ins, out| {
+                lim.process(ctx, ins, out);
+                fast += lim.fast_path_samples;
+                lim.fast_path_samples = 0;
+            },
+            &inputs,
+            channels,
+            block,
+        );
+        let mut reference = RefLimiter::new();
+        let want = run(
+            |_, ins, out| reference.process(ins, out),
+            &inputs,
+            channels,
+            block,
+        );
+        let total = input.len() * input[0].len();
+        (got == want, fast as f64 / total as f64)
+    }
+
+    #[test]
+    fn limiter_peak_gain_bound_covers_every_kernel_row() {
+        let kernel = build_sinc_kernel();
+        let bound = kernel_peak_gain_bound(&kernel);
+        assert!((1.0..4.0).contains(&bound), "bound {bound}");
+        // Worst case for a row: samples of magnitude 1 with the signs of the
+        // row's coefficients reach exactly sum |c|.
+        for row in kernel.chunks(2 * SINC_HALF_TAPS) {
+            let worst: f32 = row.iter().map(|c| c * c.signum()).sum();
+            assert!(worst <= bound, "row sum {worst} above bound {bound}");
+        }
+    }
+
+    #[test]
+    fn limiter_peak_estimates_stay_under_the_bound() {
+        let kernel = build_sinc_kernel();
+        let bound = kernel_peak_gain_bound(&kernel);
+        let taps = 2 * SINC_HALF_TAPS;
+        let center = 66usize;
+        let line_len = center + SINC_HALF_TAPS + 2;
+        let mut rng = Lcg(29);
+        let mut tightest = 0.0f32;
+        for trial in 0..2000 {
+            let amp = [1.0f32, 0.37, 1e-3, 3e5][trial % 4];
+            let mut line = DelayLine::new();
+            line.resize(line_len);
+            // Odd trials: the sign pattern of one kernel row, aligned with
+            // the centered estimate's "before" segment (the worst case for
+            // that row); even trials: random values.
+            let row = &kernel[(trial % (LIMITER_OVERSAMPLE - 1)) * taps..][..taps];
+            let mut vals = alloc::vec![0.0f32; line_len];
+            for (d, v) in vals.iter_mut().enumerate() {
+                *v = if trial % 2 == 1 {
+                    let k = center as isize - d as isize;
+                    if (-(SINC_HALF_TAPS as isize)..SINC_HALF_TAPS as isize).contains(&k) {
+                        amp * row[(k + SINC_HALF_TAPS as isize) as usize].signum()
+                    } else {
+                        0.0
+                    }
+                } else {
+                    amp * rng.next()
+                };
+            }
+            // Write oldest first so that `read(d) == vals[d]`.
+            for d in (0..line_len).rev() {
+                line.write(vals[d]);
+                if d > 0 {
+                    line.advance();
+                }
+            }
+            let m = vals.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let limit = m * bound;
+            let causal = causal_true_peak(&line, &kernel);
+            let centered = centered_true_peak(&line, center, &kernel);
+            assert!(causal <= limit && centered <= limit, "trial {trial}");
+            tightest = tightest.max(causal / limit).max(centered / limit);
+        }
+        // The aligned sign patterns reach the bound up to its slack.
+        assert!(tightest > 0.999, "tightest {tightest}");
+    }
+
+    #[test]
+    fn limiter_fast_path_matches_full_search_bitwise() {
+        let len = 20_000;
+        let bound = kernel_peak_gain_bound(&build_sinc_kernel());
+        // (name, input, ceiling, release, fast path expected somewhere)
+        type Case = (&'static str, Signal, Option<Signal>, Option<Signal>, bool);
+        let mut cases: Vec<Case> = Vec::new();
+        for channels in [1usize, 2, 3] {
+            // Below: quiet noise and silence, fast path throughout.
+            cases.push((
+                "silence",
+                signal(channels, len, |_, _| 0.0),
+                None,
+                None,
+                true,
+            ));
+            cases.push((
+                "quiet noise",
+                noise(channels, len, 0.05, 3),
+                None,
+                None,
+                true,
+            ));
+            // Above: hot noise and a hot sine, limiting throughout.
+            cases.push(("hot noise", noise(channels, len, 1.5, 5), None, None, false));
+            cases.push((
+                "hot sine",
+                signal(channels, len, |c, n| {
+                    2.0 * (n as f32 * 0.31 + c as f32).sin()
+                }),
+                None,
+                None,
+                false,
+            ));
+            // Bursts: loud passages separated by silence, so the gain
+            // recovers through the release while the fast path is active.
+            cases.push((
+                "bursts",
+                {
+                    let mut s = noise(channels, len, 1.2, 9);
+                    for c in s.iter_mut() {
+                        for (n, x) in c.iter_mut().enumerate() {
+                            if (n / 1500) % 3 != 0 {
+                                *x *= 0.001;
+                            }
+                        }
+                    }
+                    s
+                },
+                None,
+                None,
+                true,
+            ));
+            // At threshold: a constant-amplitude square wave whose peak sits
+            // exactly on, just below and just above the fast-path edge.
+            for (name, offset_db) in [("edge", 0.0f32), ("edge-", -1e-4), ("edge+", 1e-4)] {
+                let amp = 0.3f32;
+                let ceiling = fast_path_edge_ceiling(bound, amp) + offset_db;
+                cases.push((
+                    name,
+                    signal(channels, len, |_, n| if n % 2 == 0 { amp } else { -amp }),
+                    Some(signal(channels, len, |_, _| ceiling)),
+                    None,
+                    false,
+                ));
+            }
+            // A slow level ramp from silence to well over the ceiling, so
+            // the decision changes within blocks and between them.
+            cases.push((
+                "ramp",
+                {
+                    let mut rng = Lcg(13);
+                    signal(channels, len, |_, n| {
+                        2.0 * (n as f32 / len as f32) * rng.next()
+                    })
+                },
+                None,
+                None,
+                true,
+            ));
+            // Modulated ceiling and release: stepped and audio-rate.
+            cases.push((
+                "modulated",
+                noise(channels, len, 0.2, 17),
+                Some(signal(channels, len, |_, n| {
+                    if (n / 700) % 2 == 0 {
+                        2.0
+                    } else {
+                        -6.0 + 3.0 * (n as f32 * 0.01).sin()
+                    }
+                })),
+                Some(signal(channels, len, |_, n| {
+                    0.02 + 0.019 * (n as f32 * 0.001).sin()
+                })),
+                true,
+            ));
+            // Non-finite input and extreme ceilings.
+            cases.push((
+                "non-finite",
+                signal(channels, len, |_, n| match n % 4000 {
+                    100 => f32::NAN,
+                    2100 => f32::INFINITY,
+                    _ => 0.01,
+                }),
+                None,
+                None,
+                true,
+            ));
+            for (name, c) in [
+                ("ceiling -200", -200.0f32),
+                ("ceiling +800", 800.0),
+                ("ceiling nan", f32::NAN),
+            ] {
+                cases.push((
+                    name,
+                    noise(channels, len, 0.01, 21),
+                    Some(signal(channels, len, |_, _| c)),
+                    None,
+                    false,
+                ));
+            }
+        }
+        for (name, input, ceiling, release, expect_fast) in &cases {
+            for block in [128usize, 64, 37] {
+                let (same, fast) =
+                    compare_limiter(input, ceiling.as_ref(), release.as_ref(), block);
+                assert!(
+                    same,
+                    "{name} / {} ch / block {block}: limiter output differs",
+                    input.len()
+                );
+                std::eprintln!(
+                    "{name:>14} {} ch block {block:>3}: fast {fast:.3}",
+                    input.len()
+                );
+                if *expect_fast {
+                    assert!(fast > 0.0, "{name}: fast path never taken");
+                }
+                if name.starts_with("hot") || *name == "edge-" {
+                    assert!(fast == 0.0, "{name}: fast path taken above the threshold");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_edge_and_reinit_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn run_lim(lim: &mut Limiter, sig: &[f32], release: f32, block: usize, sr: f32) -> Vec<u32> {
+        let ctx = ProcessContext::new(sr, block);
+        let mut out_bits = Vec::new();
+        let mut start = 0;
+        while start < sig.len() {
+            let n = block.min(sig.len() - start);
+            let mut b = AudioBuffer::new(1, n);
+            b.channel_mut(0).samples_mut()[..n].copy_from_slice(&sig[start..start + n]);
+            let mut r = AudioBuffer::new(1, n);
+            r.channel_mut(0).samples_mut()[..n].fill(release);
+            let mut out = AudioBuffer::new(1, n);
+            lim.process(&ctx, &[Some(&b), None, Some(&r)], &mut out);
+            out_bits.extend(out.channel(0).samples()[..n].iter().map(|x| x.to_bits()));
+            start += n;
+        }
+        out_bits
+    }
+
+    /// Reference: same limiter with the fast path disabled by an infinite bound.
+    fn reference(sig: &[f32], release: f32, block: usize) -> Vec<u32> {
+        let mut lim = Limiter::new();
+        lim.init(&ProcessContext::new(44100.0, block));
+        lim.peak_gain_bound = f32::INFINITY; // block_quiet always false
+        run_lim(&mut lim, sig, release, block, 44100.0)
+    }
+
+    /// A single huge spike that, at some block's first sample, sits exactly at the
+    /// oldest delay the centered estimator reads (lookahead + SINC_HALF_TAPS).
+    #[test]
+    fn a_spike_on_the_oldest_tap_read_matches_the_full_search() {
+        let lookahead = ((LIMITER_LOOKAHEAD_SECS * 44100.0) as usize).max(SINC_HALF_TAPS + 2);
+        for block in [1usize, 64, 37] {
+            let n0 = block * ((2000 / block) + 1);
+            let s = n0 - (lookahead + SINC_HALF_TAPS);
+            let mut sig = alloc::vec![0.001f32; 4000];
+            sig[s] = 1e8;
+            let mut lim = Limiter::new();
+            lim.init(&ProcessContext::new(44100.0, block));
+            let got = run_lim(&mut lim, &sig, 0.0001, block, 44100.0);
+            let want = reference(&sig, 0.0001, block);
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(first.is_none(), "block {block}: first diff at {first:?}");
+        }
+    }
+
+    /// Initialising again at a different sample rate must not reuse memos or cached coefficients.
+    #[test]
+    fn limiter_reinitialised_at_a_new_sample_rate_matches_a_fresh_one() {
+        let sig: Vec<f32> = (0..3000).map(|n| 1.5 * ((n as f32) * 0.37).sin()).collect();
+        let mut lim = Limiter::new();
+        lim.init(&ProcessContext::new(44100.0, 64));
+        let _ = run_lim(&mut lim, &sig, 0.05, 64, 44100.0);
+        lim.init(&ProcessContext::new(48000.0, 64));
+        lim.reset();
+        let got = run_lim(&mut lim, &sig, 0.05, 64, 48000.0);
+        let mut fresh = Limiter::new();
+        fresh.init(&ProcessContext::new(48000.0, 64));
+        let want = run_lim(&mut fresh, &sig, 0.05, 64, 48000.0);
+        assert!(got == want);
+    }
+
+    #[test]
+    fn biquad_reinitialised_at_a_new_sample_rate_matches_a_fresh_one() {
+        let sig: Vec<f32> = (0..2000).map(|n| ((n as f32) * 0.37).sin()).collect();
+        let go = |f: &mut BiquadLPF, sr: f32| {
+            let ctx = ProcessContext::new(sr, 64);
+            let mut bits = Vec::new();
+            for c in sig.chunks(64) {
+                let mut b = AudioBuffer::new(1, c.len());
+                b.channel_mut(0).samples_mut().copy_from_slice(c);
+                let mut out = AudioBuffer::new(1, c.len());
+                f.process(&ctx, &[Some(&b)], &mut out);
+                bits.extend(out.channel(0).samples().iter().map(|x| x.to_bits()));
+            }
+            bits
+        };
+        let mut f = BiquadLPF::new();
+        f.init(&ProcessContext::new(44100.0, 64));
+        let _ = go(&mut f, 44100.0);
+        f.init(&ProcessContext::new(96000.0, 64));
+        f.reset();
+        let got = go(&mut f, 96000.0);
+        let mut g = BiquadLPF::new();
+        g.init(&ProcessContext::new(96000.0, 64));
+        assert!(got == go(&mut g, 96000.0));
     }
 }
